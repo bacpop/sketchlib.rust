@@ -3,6 +3,7 @@
 
 Examples:
   python3 scripts/benchmark_gpu.py 1m
+  python3 scripts/benchmark_gpu.py 1m --gpu-ids 0:3 --gpu-counts 1:4 --repeats 4
   python3 scripts/benchmark_gpu.py /data/large_db \
       --batch-sizes 2500,5000,10000 --gpu-counts 1:3 --gpu-ids 0:3 \
       --max-in-flight-tiles 2,4,8 --threads 16 --repeats 3 \
@@ -15,8 +16,10 @@ With four IDs, a two-GPU phase runs two jobs at once. A three-GPU phase runs
 one job and leaves the fourth GPU idle. List exactly as many IDs as a phase
 uses per run for serial timing. ``--threads`` applies to each subprocess,
 and concurrent jobs share host resources such as CPU and PCIe bandwidth.
-Warm-ups and measurements are both recorded in the CSV's ``phase`` column.
-Rows for a parameter combination are written together when it finishes.
+Measured repeats of a combination can run concurrently on different GPU
+groups, including groups with different GPU models. Each group warms up a
+combination before measuring it for the first time. The CSV's ``phase`` and
+``gpu_ids`` columns identify warm-ups, measurements, and their assigned GPUs.
 """
 
 import argparse
@@ -59,7 +62,7 @@ def positive_integer_values(value):
     return values
 
 
-def run_combination(args, repo, binary, database, gpu_group, combination):
+def run_repeat(args, repo, binary, database, gpu_group, combination, repeat, warmups):
     batch, in_flight, threads, kmer, knn = combination
     gpu_ids = ",".join(map(str, gpu_group))
     command = [
@@ -74,8 +77,9 @@ def run_combination(args, repo, binary, database, gpu_group, combination):
     command_text = shlex.join(command)
 
     rows = []
-    for phase, count in (("warmup", args.warmups), ("measure", args.repeats)):
-        for iteration in range(1, count + 1):
+    phases = (("warmup", range(1, warmups + 1), warmups), ("measure", (repeat,), args.repeats))
+    for phase, iterations, count in phases:
+        for iteration in iterations:
             print(f"{phase} {iteration}/{count}: {command_text}", flush=True)
             timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
             started = time.perf_counter()
@@ -104,21 +108,35 @@ def run_combination(args, repo, binary, database, gpu_group, combination):
 
 def run_gpu_count(args, repo, binary, database, gpu_count):
     gpu_groups = [
-        args.gpu_ids[start:start + gpu_count]
+        tuple(args.gpu_ids[start:start + gpu_count])
         for start in range(0, len(args.gpu_ids) - gpu_count + 1, gpu_count)
     ]
     combinations = itertools.product(
         args.batch_sizes, args.max_in_flight_tiles, args.threads, args.kmers, args.knn,
     )
+    jobs = (
+        (index, combination, repeat)
+        for index, combination in enumerate(combinations)
+        for repeat in range(1, args.repeats + 1)
+    )
     print(f"{gpu_count} GPUs per run, {len(gpu_groups)} GPU groups", flush=True)
     with ThreadPoolExecutor(max_workers=len(gpu_groups)) as executor:
         pending = {}
+        last_combination = {}
 
         def submit_next(group):
-            combination = next(combinations, None)
-            if combination is not None:
-                future = executor.submit(run_combination, args, repo, binary, database, group, combination)
-                pending[future] = group
+            job = next(jobs, None)
+            if job is None:
+                return
+            index, combination, repeat = job
+            # Jobs for a combination are contiguous, so a group only needs
+            # to remember the last combination it ran in this phase.
+            warmups = args.warmups if last_combination.get(group) != index else 0
+            last_combination[group] = index
+            future = executor.submit(
+                run_repeat, args, repo, binary, database, group, combination, repeat, warmups,
+            )
+            pending[future] = group
 
         for group in gpu_groups:
             submit_next(group)
@@ -175,11 +193,11 @@ def main():
     )
     parser.add_argument(
         "--warmups", type=int, default=1,
-        help="number of unscored warm-up runs per parameter combination (also recorded in the CSV)",
+        help="unscored warm-up runs per participating GPU group and parameter combination",
     )
     parser.add_argument(
         "--repeats", type=int, default=3,
-        help="number of measured runs per parameter combination",
+        help="total measured runs per parameter combination and GPU count, across all GPU groups",
     )
     parser.add_argument(
         "--output", type=Path, default=Path("gpu_benchmark.csv"),
