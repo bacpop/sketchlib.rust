@@ -93,8 +93,6 @@ wasm-bindgen = {version = "0.2.119" }
 wasm-bindgen-file-reader = {version = "1" }
 console_error_panic_hook = {version = "0.1.7" }
 json = {version = "0.12.4" }
-speedytree = {version = "0.1.0" }
-getrandom = {version = "0.2", features = ["js"]}
 web-sys = {version = "0.3.77",features = ["Blob", "console", "Document", "Element", "HtmlCanvasElement", "HtmlImageElement", "Response", "Window"]}
 js-sys = {version = "0.3.51" }
 
