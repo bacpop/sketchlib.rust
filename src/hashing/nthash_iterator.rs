@@ -1,6 +1,4 @@
 //! Functions to support `ntHash` generation over sequences
-#[cfg(not(target_family = "wasm"))]
-use needletail::{parse_fastx_file, parser::Format};
 
 #[cfg(target_family = "wasm")]
 use crate::fastx_wasm::{open_fasta, open_fastq};
@@ -48,14 +46,21 @@ pub struct NtHashIterator {
 }
 
 impl RollHash for NtHashIterator {
-    fn set_k(&mut self, k: usize) {
+    fn set_k(&mut self, k: usize) -> anyhow::Result<()> {
         if k != self.k {
             self.k = k;
             self.offset_idx = 0; // rewind: offsets must be re-traversed for each k
             if self.next_iterator(0).is_none() {
-                panic!("K-mer larger than smallest valid sequence");
+                let seq_str =
+                    std::str::from_utf8(&self.seq).unwrap_or("<not a valid UTF-8 string>");
+                return Err(anyhow::anyhow!(
+                    "K-mer size {} larger than smallest valid sequence {}",
+                    k,
+                    seq_str
+                ));
             }
         }
+        Ok(())
     }
 
     /// Retrieve the current hash (minimum of forward and reverse complement hashes)
@@ -91,22 +96,13 @@ impl RollHash for NtHashIterator {
 impl NtHashIterator {
     #[cfg(not(target_family = "wasm"))]
     /// Creates a new ntHash iterator, by loading DNA sequences into memory
-    pub fn new(files: &[String], k: usize, rc: bool, min_qual: u8) -> Vec<Self> {
-        // Check if we're working with reads, and initalise the filter if so
-        let mut reader_peek = parse_fastx_file(files[0].clone())
-            .unwrap_or_else(|_| panic!("Invalid path/file: {}", files[0]));
-        let seq_peek = reader_peek
-            .next()
-            .expect("Invalid FASTA/Q record")
-            .expect("Invalid FASTA/Q record");
-        let mut reads = false;
-        if seq_peek.format() == Format::Fastq {
-            reads = true;
-            if files.len() > 2 {
-                panic!("Input files are reads, but there are more than two input files");
-            }
-        }
-
+    pub fn new<I: Iterator<Item = (Vec<u8>, Option<Vec<u8>>)>>(
+        files: &mut [I],
+        k: usize,
+        rc: bool,
+        min_qual: u8,
+        reads: bool,
+    ) -> anyhow::Result<Vec<Self>> {
         let mut seq = Vec::new();
         let mut offsets = Vec::new();
         let mut acgt = [0, 0, 0, 0];
@@ -114,7 +110,7 @@ impl NtHashIterator {
 
         // Read sequence into memory (as we go through multiple times)
         log::debug!("Preprocessing sequence");
-        for file in files.iter() {
+        for file in files.iter_mut() {
             Self::add_dna_seq(
                 file,
                 min_qual,
@@ -140,8 +136,8 @@ impl NtHashIterator {
             non_acgt,
             reads,
         };
-        hash_it.set_k(k);
-        vec![hash_it]
+        hash_it.set_k(k)?;
+        Ok(vec![hash_it])
     }
 
     #[cfg(target_family = "wasm")]
@@ -198,33 +194,30 @@ impl NtHashIterator {
         if let Some(fileobj) = files.1 {
             hash_it.add_dna_seq(fileobj, min_qual, proportion_reads);
         }
-        hash_it.set_k(k);
+        hash_it.set_k(k).expect("k-mer size larger than the query");
         vec![hash_it]
     }
 
     #[cfg(not(target_family = "wasm"))]
-    fn add_dna_seq(
-        filename: &str,
+    fn add_dna_seq<I: Iterator<Item = (Vec<u8>, Option<Vec<u8>>)>>(
+        records: &mut I,
         min_qual: u8,
         seq: &mut Vec<u8>,
         offsets: &mut Vec<usize>,
         acgt: &mut [usize; 4],
         non_acgt: &mut usize,
     ) {
-        let mut reader =
-            parse_fastx_file(filename).unwrap_or_else(|_| panic!("Invalid path/file: {filename}"));
-
         // Current byte
         let mut b = 0;
         // Nucleotide index within byte 0-3
         let mut i = 0;
 
-        while let Some(record) = reader.next() {
-            let seqrec = record.expect("Invalid FASTA/Q record");
-
-            for (base_idx, base) in seqrec.seq().iter().enumerate() {
-                if valid_base(*base) && seqrec.qual().is_none_or(|q| q[base_idx] >= min_qual) {
-                    let encoded_base = encode_base(*base);
+        for record in records {
+            let bases_iter = record.0.into_iter();
+            let qual = record.1;
+            for (base_idx, base) in bases_iter.enumerate() {
+                if valid_base(base) && qual.as_ref().is_none_or(|q| q[base_idx] >= min_qual) {
+                    let encoded_base = encode_base(base);
                     acgt[encoded_base as usize] += 1;
                     b |= encoded_base;
                     i += 1;
@@ -473,7 +466,7 @@ impl NtHashIterator {
             non_acgt,
             reads: false,
         };
-        hash_it.set_k(k);
+        hash_it.set_k(k).unwrap();
         hash_it
     }
 }
@@ -658,9 +651,9 @@ mod tests {
         // Simulate the sketch command: one iterator, multiple set_k calls in sequence.
         let mut it = NtHashIterator::from_seq(seq, 3, true);
         let hashes_k3: Vec<u64> = it.by_ref().collect();
-        it.set_k(5);
+        it.set_k(5).unwrap();
         let hashes_k5: Vec<u64> = it.by_ref().collect();
-        it.set_k(7);
+        it.set_k(7).unwrap();
         let hashes_k7: Vec<u64> = it.by_ref().collect();
         assert_eq!(hashes_k3, ref_hashes(seq, 3, true), "k=3 hashes wrong");
         assert_eq!(

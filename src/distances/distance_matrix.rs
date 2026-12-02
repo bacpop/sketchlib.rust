@@ -113,13 +113,18 @@ pub trait Distances<'a> {
         }
         names
     }
+
+    /// The number of reference and query (if set) samples
+    fn n_samples(&self) -> (usize, Option<usize>);
+
+    /// The (rows, columns) of the underlying data (C-order/row-major)
+    fn shape(&self) -> (usize, usize);
 }
 
 /// A dense distance matrix in long form, which can represent ref vs ref
 /// or ref vs query depending on whether `query_names` is set
 pub struct DistanceMatrix<'a> {
-    /// The total number of distances (upper triangle only)
-    pub n_distances: usize,
+    n_distances: usize,
     jaccard: DistType,
     distances: Vec<f32>,
     ref_names: Vec<&'a str>,
@@ -160,15 +165,52 @@ impl<'a> DistanceMatrix<'a> {
         }
     }
 
-    /// Reference to the underlying distances which can be written to
+    /// Reference to the underlying distances. User needs to deal with shape
+    pub fn dists_as_ref(&self) -> &Vec<f32> {
+        &self.distances
+    }
+
+    /// Reference to the underlying distances which can be written to (typically used for parallel construction)
     pub fn dists_mut(&mut self) -> &mut Vec<f32> {
         &mut self.distances
+    }
+
+    /// Iterates over the distances as `(primary, accessory)` pairs.
+    ///
+    /// The second element is `Some` only for [`DistType::CoreAcc`] matrices
+    /// (interleaved core/accessory pairs written by `self_dists_all`/`cross_dists_all`);
+    /// `None` for Jaccard/ANI matrices, where each entry is a single value. Iteration
+    /// order matches the row-major order used by `Display` (ref-outer, query- or
+    /// ref-inner — see `self_dists_all`/`cross_dists_all` docs).
+    pub fn dists_iter(&self) -> Box<dyn Iterator<Item = (f32, Option<f32>)> + '_> {
+        if self.jaccard == DistType::CoreAcc {
+            Box::new(
+                self.distances
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| (pair[0], Some(pair[1]))),
+            )
+        } else {
+            Box::new(self.distances.iter().copied().map(|d| (d, None)))
+        }
     }
 }
 
 impl<'a> Distances<'a> for DistanceMatrix<'a> {
     fn jaccard(&self) -> &DistType {
         &self.jaccard
+    }
+
+    fn n_samples(&self) -> (usize, Option<usize>) {
+        (
+            self.ref_names.len(),
+            self.query_names.as_ref().map(|q_names| q_names.len()),
+        )
+    }
+
+    fn shape(&self) -> (usize, usize) {
+        (self.n_distances, self.n_dist_cols())
     }
 }
 
@@ -274,7 +316,14 @@ pub enum DistVec {
     CoreAcc(Vec<SparseCoreAcc>),
 }
 
-/// A sparse distance matrix with a maximum of `knn` distances for each sample
+/// A sparse distance matrix with a maximum of `knn` distances for each sample.
+///
+/// In self-query mode (one database), `query_names` is `None` and `ref_names` is
+/// used for both row iteration and column index lookup.
+///
+/// In cross-query mode (two databases), `query_names` holds the query genome names
+/// (one per row) and `ref_names` holds the reference genome names (indexed by
+/// the stored neighbour index inside each distance item).
 pub struct SparseDistanceMatrix<'a> {
     /// Total number of distances
     pub n_distances: usize,
@@ -282,16 +331,17 @@ pub struct SparseDistanceMatrix<'a> {
     pub knn: usize,
     jaccard: DistType,
     distances: DistVec,
+    /// Reference genome names — used as column labels (neighbour index lookup)
     ref_names: Vec<&'a str>,
+    /// Query genome names — used as row labels in cross-query mode (`None` in self-query mode)
+    query_names: Option<Vec<&'a str>>,
 }
 
 impl<'a> SparseDistanceMatrix<'a> {
-    /// Create a new sparse distance matrix for a [`MultiSketch`] keeping the
-    /// minimum `knn` distances with distance options set by `jaccard`
+    /// Self-query constructor: one database, rows and columns are the same set.
     pub fn new(ref_sketches: &'a MultiSketch, knn: usize, jaccard: DistType) -> Self {
         let n_distances = ref_sketches.number_samples_loaded() * knn;
 
-        // Pre-allocate distances
         let distances = match jaccard {
             DistType::CoreAcc => DistVec::CoreAcc(vec![SparseCoreAcc(0, 0.0, 0.0); n_distances]),
             DistType::Jaccard(_, _, _) => {
@@ -305,17 +355,46 @@ impl<'a> SparseDistanceMatrix<'a> {
             jaccard,
             distances,
             ref_names: Self::sketch_names(ref_sketches),
+            query_names: None,
         }
+    }
+
+    /// Cross-query constructor: two databases.
+    /// Rows are query genomes; column indices index into the reference genome list.
+    pub fn new_cross_query(
+        ref_sketches: &'a MultiSketch,
+        query_sketches: &'a MultiSketch,
+        knn: usize,
+        jaccard: DistType,
+    ) -> Self {
+        let n_query = query_sketches.number_samples_loaded();
+        let n_distances = n_query * knn;
+
+        let distances = match jaccard {
+            DistType::CoreAcc => DistVec::CoreAcc(vec![SparseCoreAcc(0, 0.0, 0.0); n_distances]),
+            DistType::Jaccard(_, _, _) => {
+                DistVec::Jaccard(vec![SparseJaccard(0, 0.0); n_distances])
+            }
+        };
+
+        Self {
+            n_distances,
+            knn,
+            jaccard,
+            distances,
+            ref_names: Self::sketch_names(ref_sketches),
+            query_names: Some(Self::sketch_names(query_sketches)),
+        }
+    }
+
+    /// Reference/borrow of underlying distance storage
+    pub fn dists_as_ref(&self) -> &DistVec {
+        &self.distances
     }
 
     /// Mutable reference to the underlying distance storage
     pub fn dists_mut(&mut self) -> &mut DistVec {
         &mut self.distances
-    }
-
-    /// Reference to the completed sparse distance entries.
-    pub fn dists_as_ref(&self) -> &DistVec {
-        &self.distances
     }
 }
 
@@ -323,28 +402,40 @@ impl<'a> Distances<'a> for SparseDistanceMatrix<'a> {
     fn jaccard(&self) -> &DistType {
         &self.jaccard
     }
+
+    fn n_samples(&self) -> (usize, Option<usize>) {
+        (
+            self.ref_names.len(),
+            self.query_names.as_ref().map(|q_names| q_names.len()),
+        )
+    }
+
+    fn shape(&self) -> (usize, usize) {
+        (self.n_distances, self.knn)
+    }
 }
 
 impl fmt::Display for SparseDistanceMatrix<'_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let mut ref_name_iter = self.ref_names.iter();
-        let mut ref_name = ref_name_iter.next().unwrap();
+        // In cross-query mode use query genome names as row labels;
+        // in self-query mode fall back to ref_names.
+        let query_names = self.query_names.as_deref().unwrap_or(&self.ref_names);
+        let mut row_name_iter = query_names.iter();
+        let mut row_name = row_name_iter.next().unwrap();
         let mut k = 0;
         match &self.distances {
             DistVec::Jaccard(dists) => {
                 for dist_item in dists {
                     k += 1;
                     if k > self.knn {
-                        ref_name = ref_name_iter.next().unwrap();
+                        row_name = row_name_iter.next().unwrap();
                         k = 1;
                     }
-                    let query_name = self.ref_names[dist_item.0];
-                    // If fewer items than knn, padded with ref=query and dist=1.0 values
-                    // which are skipped here
-                    // TODO: more rust-like way of doing this would be to have
-                    // SparseJaccard as an enum with an empty value
-                    if dist_item.1 < 1.0_f32 || query_name != *ref_name {
-                        writeln!(f, "{ref_name}\t{query_name}\t{}", dist_item.1)?;
+                    // dist_item.0 is always an index into ref_names
+                    let col_name = self.ref_names[dist_item.0];
+                    // Padding entries (dist == 1.0, col == row) are skipped
+                    if dist_item.1 < 1.0_f32 || col_name != *row_name {
+                        writeln!(f, "{row_name}\t{col_name}\t{}", dist_item.1)?;
                     }
                 }
             }
@@ -352,12 +443,12 @@ impl fmt::Display for SparseDistanceMatrix<'_> {
                 for dist_item in dists {
                     k += 1;
                     if k > self.knn {
-                        ref_name = ref_name_iter.next().unwrap();
+                        row_name = row_name_iter.next().unwrap();
                         k = 1;
                     }
                     writeln!(
                         f,
-                        "{ref_name}\t{}\t{}\t{}",
+                        "{row_name}\t{}\t{}\t{}",
                         self.ref_names[dist_item.0], dist_item.1, dist_item.2,
                     )?;
                 }

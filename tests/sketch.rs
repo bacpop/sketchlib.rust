@@ -70,6 +70,7 @@ mod tests {
             .assert()
             .stdout_eq(sandbox.snapbox_file("read_sketch_info.stdout", TestDir::Correct));
 
+        // FASTQ read length is estimated from minima normalized over the full u64 hash space.
         Command::new(cmd::cargo_bin!("sketchlib"))
             .current_dir(sandbox.get_wd())
             .arg("info")
@@ -140,39 +141,97 @@ mod tests {
     }
 
     #[test]
-    /// Check that older databases can still be read correctly
-    /// (some fields added on .skm in v0.2.0)
-    fn legacy_databases() {
+    /// The MultiSketch (.skd/.skm) format changed as of v0.4; older databases
+    /// (this fixture is v0.1.3) must still load successfully — with a
+    /// `log::warn!`, not a hard error — so distances can be calculated
+    /// against them in legacy mode. See `MultiSketch::is_legacy_format`.
+    fn legacy_database_loads_with_warning() {
         use sketchlib::sketch::multisketch::MultiSketch;
         let sandbox = TestSetup::setup();
-        sandbox.copy_input_file_to_wd("R6.fa.gz");
-        sandbox.copy_input_file_to_wd("TIGR4.fa.gz");
 
-        // Old command:
-        // sketchlib sketch -v -o legacy_db --k-vals 17,21,25 -s 100 R6.fa.gz TIGR4.fa.gz
+        let sketches =
+            MultiSketch::load_metadata(&sandbox.file_string("legacy_db", TestDir::Input))
+                .expect("Loading a pre-v0.4 sketch file should now succeed (legacy mode)");
+        assert!(
+            sketches.is_legacy_format(),
+            "legacy_db.skm (v0.1.3) should be detected as legacy format"
+        );
+        assert_eq!(sketches.number_samples_loaded(), 2);
+        assert_eq!(sketches.kmer_lengths(), &[17, 21, 25]);
+    }
+
+    #[test]
+    fn legacy_bitpack_metadata_loads_correctly() {
+        use sketchlib::sketch::multisketch::MultiSketch;
+        let sandbox = TestSetup::setup();
+
+        let sketches =
+            MultiSketch::load_metadata(&sandbox.file_string("legacy_bitpack", TestDir::Input))
+                .expect("Loading legacy_bitpack.skm should succeed");
+        assert!(sketches.is_legacy_format());
+        assert_eq!(sketches.number_samples_loaded(), 1);
+        assert_eq!(sketches.kmer_lengths(), &[31]);
+        assert_eq!(sketches.sketch_size, 1024);
+    }
+
+    #[test]
+    fn new_database_is_not_legacy_format() {
+        use sketchlib::sketch::multisketch::MultiSketch;
+        let sandbox = TestSetup::setup();
 
         Command::new(cmd::cargo_bin!("sketchlib"))
             .current_dir(sandbox.get_wd())
             .arg("sketch")
             .arg("-o")
-            .arg("new_db")
-            .args(["-v", "--k-vals", "17,21,25", "-s", "100"])
-            .arg("R6.fa.gz")
-            .arg("TIGR4.fa.gz")
+            .arg("fresh")
+            .args(["-v", "-k", "21"])
+            .arg(sandbox.file_string("R6.fa.gz", TestDir::Input))
             .assert()
             .success();
 
-        // Check .skm the same
-        let new_sketch: MultiSketch =
-            MultiSketch::load_metadata(&sandbox.file_string("new_db", TestDir::Output))
-                .expect("Failed to load new sketch");
-        let expected_sketch =
-            MultiSketch::load_metadata(&sandbox.file_string("legacy_db", TestDir::Input))
-                .expect("Failed to load legacy sketch");
+        let sketches = MultiSketch::load_metadata(&sandbox.file_string("fresh", TestDir::Output))
+            .expect("Loading a freshly-sketched database should succeed");
+        assert!(!sketches.is_legacy_format());
+    }
+
+    #[test]
+    fn load_matches_load_metadata_then_read_sketch_data() {
+        use sketchlib::sketch::multisketch::MultiSketch;
+        let sandbox = TestSetup::setup();
+
+        Command::new(cmd::cargo_bin!("sketchlib"))
+            .current_dir(sandbox.get_wd())
+            .arg("sketch")
+            .arg("-o")
+            .arg("loadtest")
+            .args(["-k", "31"])
+            .arg(sandbox.file_string("14412_3#82.contigs_velvet.fa.gz", TestDir::Input))
+            .arg(sandbox.file_string("14412_3#84.contigs_velvet.fa.gz", TestDir::Input))
+            .assert()
+            .success();
+
+        let prefix = sandbox.file_string("loadtest", TestDir::Output);
+
+        let mut separate =
+            MultiSketch::load_metadata(&prefix).expect("failed to load metadata separately");
+        separate.read_sketch_data(&prefix);
+
+        let combined = MultiSketch::load(&prefix).expect("failed to load combined");
 
         assert_eq!(
-            new_sketch, expected_sketch,
-            "Sketch metadata does not match legacy and new version"
+            separate, combined,
+            "MultiSketch::load should match load_metadata + read_sketch_data"
         );
+
+        // sketch_metadata() should expose the same names as the indexed accessors
+        let names: Vec<&str> = combined
+            .sketch_metadata()
+            .iter()
+            .map(|s| s.name())
+            .collect();
+        assert_eq!(names.len(), combined.number_samples_loaded());
+        for (idx, name) in names.iter().enumerate() {
+            assert_eq!(*name, combined.sketch_name(idx));
+        }
     }
 }

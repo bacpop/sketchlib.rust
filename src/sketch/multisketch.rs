@@ -11,13 +11,26 @@ use hashbrown::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::hashing::HashType;
-use crate::sketch::num_bins;
-use crate::sketch::sketch_datafile::SketchArrayReader;
-use crate::sketch::sketch_datafile::SketchArrayWriter;
-use crate::sketch::Sketch;
-use crate::sketch::CURRENT_BBITS;
+use crate::sketch::sketch_datafile::{SketchArrayReader, SketchArrayWriter};
+use crate::sketch::{aligned_sketch_vec, aligned_sketch_vec_with_capacity, num_bins};
+use crate::sketch::{Sketch, SketchVec};
 
 use super::sketch_datafile::append_batch;
+
+/// Minimum supported .skd/.skm format version. The on-disk `MultiSketch` layout
+/// changed as of v0.4, so files written by older versions cannot be loaded.
+pub const MIN_SKETCH_VERSION: (u64, u64, u64) = (0, 4, 0);
+
+/// Parses a `major.minor.patch` version string, returning `None` if it is
+/// missing or malformed (which covers files predating the `sketch_version` field).
+pub fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = version.split('.').map(str::parse::<u64>);
+    Some((
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+    ))
+}
 
 /// A set of sketch files, with underlying storage as .skd/.skm
 #[derive(Serialize, Deserialize)]
@@ -34,11 +47,12 @@ pub struct MultiSketch {
     // NB: another way to do this is with the ouroboros crate, which allows this to reference self
     // But this requires manual impl for ser and deser, and does the same indirection as an index anyway so not worth it
     block_reindex: Option<Vec<usize>>,
-    #[serde(skip)]
-    sketch_bins: Vec<u64>,
+    #[serde(skip, default = "aligned_sketch_vec")]
+    sketch_bins: SketchVec,
     bin_stride: usize,
     kmer_stride: usize,
     sample_stride: usize,
+    #[serde(default)]
     sketch_version: String,
     hash_type: HashType,
 }
@@ -68,7 +82,50 @@ impl MultiSketch {
             sketch_metadata: mem::take(sketches),
             name_map,
             block_reindex: None,
-            sketch_bins: Vec::new(),
+            sketch_bins: aligned_sketch_vec(),
+            bin_stride: 1,
+            kmer_stride,
+            sample_stride: kmer_stride * kmer_lengths.len(),
+            sketch_version: env!("CARGO_PKG_VERSION").to_string(),
+            hash_type,
+        }
+    }
+
+    /// Create a new container for a `Vec<Sketch>`, emptying the Vec.
+    ///
+    /// Saves the data
+    pub fn from_sketches(
+        sketches: &mut Vec<Sketch>,
+        sketch_size: u64,
+        kmer_lengths: &[usize],
+        hash_type: HashType,
+    ) -> Self {
+        for (idx, sketch) in sketches.iter_mut().enumerate() {
+            sketch.set_index(idx);
+        }
+
+        let mut name_map = HashMap::with_capacity(sketches.len());
+        for sketch in sketches.iter() {
+            name_map.insert(sketch.name().to_string(), sketch.get_index());
+        }
+
+        debug_assert!(sketch_size.is_multiple_of(u64::BITS as u64));
+        let (sketchsize64, _signs_size, usigs_size) = num_bins(sketch_size);
+        let kmer_stride = usigs_size as usize;
+
+        let mut sketch_bins = aligned_sketch_vec_with_capacity(sketches.len() * kmer_stride);
+        for sketch in sketches.iter_mut() {
+            sketch_bins.extend_from_slice(&sketch.get_usigs());
+        }
+
+        Self {
+            sketch_size,
+            sketchsize64,
+            kmer_lengths: kmer_lengths.to_vec(),
+            sketch_metadata: std::mem::take(sketches),
+            name_map,
+            block_reindex: None,
+            sketch_bins,
             bin_stride: 1,
             kmer_stride,
             sample_stride: kmer_stride * kmer_lengths.len(),
@@ -91,9 +148,24 @@ impl MultiSketch {
     pub fn load_metadata(file_prefix: &str) -> Result<Self, Error> {
         let filename = format!("{file_prefix}.skm");
         log::info!("Loading sketch metadata from {filename}");
-        let skm_file = BufReader::new(File::open(filename)?);
+        let skm_file = BufReader::new(File::open(&filename)?);
         let decompress_reader = snap::read::FrameDecoder::new(skm_file);
         let mut skm_obj: Self = ciborium::de::from_reader(decompress_reader)?;
+
+        if skm_obj.is_legacy_format() {
+            let found_version = if skm_obj.sketch_version.is_empty() {
+                "<unknown>"
+            } else {
+                &skm_obj.sketch_version
+            };
+            log::warn!(
+                "Sketch file {filename} was created with sketchlib v{found_version}, older than v{}.{}.{} — legacy mode in use, resketching advised.",
+                MIN_SKETCH_VERSION.0,
+                MIN_SKETCH_VERSION.1,
+                MIN_SKETCH_VERSION.2
+            );
+        }
+
         // For backwards compatibility (field added in v0.2.0)
         if skm_obj.sketchsize64 == 0 {
             skm_obj.sketchsize64 = skm_obj.sketch_size;
@@ -101,6 +173,13 @@ impl MultiSketch {
         }
 
         Ok(skm_obj)
+    }
+
+    /// Loads both metadata (.skm) and sketch data (.skd)
+    pub fn load(file_prefix: &str) -> Result<Self, Error> {
+        let mut multisketch = Self::load_metadata(file_prefix)?;
+        multisketch.read_sketch_data(file_prefix);
+        Ok(multisketch)
     }
 
     /// Loads metadata from an already materialised `.skm` file.
@@ -120,21 +199,6 @@ impl MultiSketch {
         let mut sketches = Self::load_metadata_bytes(metadata)?;
         sketches.read_sketch_data_bytes(data)?;
         Ok(sketches)
-    }
-
-    /// Returns whether this database predates the 16-bit current format.
-    pub fn is_legacy_format(&self) -> bool {
-        let mut version = self.sketch_version.split('.');
-        let major = version.next().and_then(|part| part.parse::<u64>().ok());
-        let minor = version.next().and_then(|part| part.parse::<u64>().ok());
-        let current_version =
-            matches!((major, minor), (Some(major), Some(minor)) if major > 0 || minor >= 4);
-        let current_stride = self
-            .sketchsize64
-            .checked_mul(CURRENT_BBITS)
-            .map(|stride| stride as usize)
-            .is_some_and(|stride| self.kmer_stride == stride);
-        !(current_version && current_stride)
     }
 
     /// Number of samples loaded from the .skm/.skd
@@ -163,6 +227,22 @@ impl MultiSketch {
     /// Type of sequence sketched
     pub fn get_hash_type(&self) -> &HashType {
         &self.hash_type
+    }
+
+    /// Returns `true` if this database predates [`MIN_SKETCH_VERSION`] (i.e.
+    /// was written with the legacy 14-bit, `SIGN_MOD`-based binning scheme
+    /// used before v0.4). Legacy databases can still have distances
+    /// calculated — `distances::self_dists_*`/`distances::cross_dists_*`
+    /// dispatch to the legacy-width Jaccard math automatically based on this
+    /// flag — but cannot be freshly created, and cannot be compared (query
+    /// mode) or merged against a new-format database.
+    pub fn is_legacy_format(&self) -> bool {
+        parse_version(&self.sketch_version).is_none_or(|version| version < MIN_SKETCH_VERSION)
+    }
+
+    /// The stored metadata for each loaded sketch
+    pub fn sketch_metadata(&self) -> &[Sketch] {
+        &self.sketch_metadata
     }
 
     /// Returns the name of the sample at the given index.
@@ -227,10 +307,12 @@ impl MultiSketch {
             .sample_stride
             .checked_mul(self.sketch_metadata.len())
             .ok_or_else(|| anyhow::anyhow!("sketch data size overflows memory limits"))?;
-        let values = bytes
-            .chunks_exact(8)
-            .map(|chunk| u64::from_le_bytes(chunk.try_into().expect("exact chunk size")))
-            .collect::<Vec<_>>();
+        // The length check above leaves no remainder.
+        let (chunks, _) = bytes.as_chunks::<8>();
+        let mut values = aligned_sketch_vec_with_capacity(chunks.len());
+        for chunk in chunks {
+            values.push(u64::from_le_bytes(*chunk));
+        }
         if values.len() != expected {
             bail!(
                 "sketch data contains {} bins but metadata requires {}",
@@ -282,6 +364,7 @@ impl MultiSketch {
         self.kmer_lengths() == sketch2.kmer_lengths()
             && self.sketch_size == sketch2.sketch_size
             && self.get_hash_type() == sketch2.get_hash_type()
+            && self.is_legacy_format() == sketch2.is_legacy_format()
     }
 
     /// Checks for append compatibility with another [`MultiSketch`] object
@@ -355,7 +438,19 @@ impl MultiSketch {
             }
         }
 
+        // Re-index retained samples to their new (compacted) position and
+        // rebuild name_map to match. `remove_genomes` filters the .skd in the
+        // same original relative order (using the pre-mutation name_map/count,
+        // by design called before this), so position `idx` here also matches
+        // the newly written .skd record `idx` it produces.
+        let mut new_name_map = HashMap::with_capacity(new_sketch_metadata.len());
+        for (idx, sketch) in new_sketch_metadata.iter_mut().enumerate() {
+            sketch.set_index(idx);
+            new_name_map.insert(sketch.name().to_string(), idx);
+        }
+
         self.sketch_metadata = new_sketch_metadata;
+        self.name_map = new_name_map;
         self.save_metadata(output_file_name)?;
         Ok(())
     }

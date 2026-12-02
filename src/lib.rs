@@ -1,5 +1,5 @@
-//! Fast distance calculations between biological sequences (DNA, AA or structures
-//! via the 3di alphabet). Distances are based on bindash approximations of the Jaccard
+//! Fast distance calculations between biological sequences (DNA, AA).
+//! Distances are based on bindash approximations of the Jaccard
 //! distance, with the [PopPUNK method](https://poppunk.bacpop.org/index.html) to calculate core and accessory distances. nthash/aahash
 //! are used for hash functions to create the sketches.
 //!
@@ -9,8 +9,7 @@
 //!   above these distances is unsupported and may lead to poor estimation of distances
 //!   without clear warning.
 //! - Short k-mer lengths are likely to match at random, see [PopPUNK's docs](https://poppunk-docs.bacpop.org/sketching.html#choosing-the-right-k-mer-lengths)
-//!   for information on how to select good lengths. Note that this library does not support
-//!   random match correction.
+//!   for information on how to select good lengths.
 //! - ANI distance resolution is highly affected by sketch size at higher mismatch
 //!   levels, so note that if you see lots of samples at around 80% they may be much lower than
 //!   this. We recommend checking the Jaccard values in this case, if they are close to 0
@@ -20,6 +19,8 @@
 //!
 //! Sketch databases have two files: `.skm` which is the metadata (samples names, base counts etc)
 //! and `.skd` which is the actual sketch data. These must have the same prefix.
+//!
+//! *NB: Sketch format was updated in v0.4.0 (breaking). Previous databases are 'legacy' and you can still calculate distances within them, but not as queries between legacy and new format databases. We recommend resketching if possible. Older releases are also available to continue to work with these files in full.*
 //!
 //! Inverted indexes are `.ski` files, and should be specified using their full name (not just the prefix).
 //! These optionally include and `.skq` file which is needed if used for preclustering.
@@ -38,11 +39,17 @@
 //!     - Three columns (fastq input): sample name and two read files
 //! - To set the k-mer size in the sketch database you can either give a list of sizes with `--k-vals`
 //!   or a sequence `--k-seq` with start,stop,step. e.g. `--k-seq 17,29,4` would sketch at k=17, 21, 25 and 29.
+//! - Some k-mer ranges we have found to work for various genomes:
+//!   | Domain/pathogen    | Typical genome size | Core distance π | min-k | max-k |
+//!   |--------------------|---------------------|-----------------|-------|-------|
+//!   | Beta-coronaviruses | 20kb                | 0.1             | 6     | 15    |
+//!   | Bacteria           | 2-5Mb               | ~0.01-0.04      | 13    | 29    |
+//!   | Fungi              | 16Mb                | ~0.01           | 15    | 31    |
+//!   | Plasmodium         | 23Mb                | 0.0005          | 17    | 31    |
 //! - Set the sketch size with `-s`. Typically 1000 is enough for species level resolution, 10000 for within-species/strain
 //!   resolution and 100000-1000000 for SNP level resolution.
 //! - To sketch amino acid sequences use `--seq-type aa --concat-fasta` if you have the typical case
 //!   of each fasta file being a multifasta with many aa sequences. Each one will then be its own sample.
-//! - You can also sketch structures with .pdb input, see 'Enabling PDB->3Di' below. This is experimental.
 //!
 //! ### Distances
 //!
@@ -87,7 +94,7 @@
 //! ```bash
 //! sketchlib inverted build -o inverted -v -k 21 -s 10 -f rfile.txt
 //! ```
-//! Provide sample labels (for example species, or clusters) with `--species-names`,
+//! Provide sample labels (for example species, or clusters) with `--phylo-clusters`,
 //! tab separated sample and label. These do not need to totally overlap with the samples in
 //! the database. Samples will be reordered so that clustered samples are next to each
 //! other in the index, reducing size and increasing efficiency.
@@ -99,6 +106,17 @@
 //! sketchlib inverted query -v -f qfile.txt --query-type match-count inverted.ski
 //! ```
 //! Queries will be sketched anew each time, we do not yet support saving these sketches.
+//!
+//! Attach metadata to references with `inverted build --metadata reference_metadata.tsv`,
+//! and to queries with `inverted query --metadata query_metadata.tsv`. Both files are
+//! headerless, with `sample_name<TAB>metadata` records. Missing or empty values become
+//! `NA`; blank lines are ignored and records without sample names are skipped, with
+//! one aggregate warning per source. Metadata cannot contain tabs, commas, or semicolons.
+//!
+//! Names are printed as `name;metadata` when metadata is available. Match lists remain
+//! comma-separated, for example `query;description<TAB>refA;description,refB;description`.
+//! In `match-count`, reference metadata appears in the header and query metadata in
+//! the first field of each row. Use `--suppress-metadata` to output names alone.
 //!
 //! Three query types are supported:
 //! - `match-count` (default). Gives the count of bins matching between samples and queries.
@@ -113,8 +131,8 @@
 //!
 //! #### Preclustering
 //! This is an accelerated nearest neighbour query reducing the total number of comparisons, that requires:
-//! - An inverted index file, and corresponding `.skq`, generated with the `--write-skq`
-//!   flag to `inverted build`. The inverted index should use a small sketch size (e.g. ~10).
+//! - An inverted index file and corresponding `.skq`, both generated by default
+//!   by `inverted build`. The inverted index should use a small sketch size (e.g. ~10).
 //! - A standard sketch database with `.skd` and `.skm`.
 //!
 //! So with `inverted.ski`, `inverted.skq`, `standard.skd` and `standard.skm` one can run:
@@ -128,16 +146,6 @@
 //! - `append` sketches new input samples, and adds them to an existing database.
 //! - `delete` removes samples from a sketch database.
 //!
-//! ## Enabling PDB->3Di
-//! conda doesn't work, so make sure it is deactivated
-//! ```bash
-//! export PYO3_PYTHON=python3
-//! python3 -m venv 3di_venv
-//! source 3di_venv/bin/activate
-//! python3 -m pip install numpy biopython mini3di
-//! cargo run -F 3di
-//! export PYTHONPATH=${PYTHONPATH}:$(realpath ./)/3di_venv/lib/python3.12/site-packages
-//! ```
 
 #![warn(missing_docs)]
 #![allow(clippy::too_many_arguments)]
@@ -145,18 +153,12 @@
 #[cfg(not(target_family = "wasm"))]
 use std::io::Write;
 #[cfg(not(target_family = "wasm"))]
-use std::sync::mpsc;
-#[cfg(not(target_family = "wasm"))]
 use std::time::Instant;
 
 #[macro_use]
 extern crate arrayref;
 extern crate num_cpus;
-use anyhow::Error;
-#[cfg(not(target_family = "wasm"))]
-use indicatif::ParallelProgressIterator;
-#[cfg(not(target_family = "wasm"))]
-use rayon::prelude::*;
+use anyhow::{bail, Error};
 
 pub mod cli;
 #[cfg(target_family = "wasm")]
@@ -195,14 +197,13 @@ use crate::io::{
     reorder_input_files, set_ostream,
 };
 
-pub mod structures;
-
 pub mod hashing;
 
 pub mod utils;
 use crate::utils::get_progress_bar;
 #[cfg(not(target_family = "wasm"))]
 use crate::utils::strip_sketch_extension;
+pub use utils::save_sketch_data;
 
 #[cfg(target_family = "wasm")]
 pub mod fastx_wasm;
@@ -245,8 +246,6 @@ pub fn main() -> Result<(), Error> {
             seq_files,
             file_list,
             concat_fasta,
-            #[cfg(feature = "3di")]
-            convert_pdb,
             output,
             kmers,
             sketch_size,
@@ -257,12 +256,11 @@ pub fn main() -> Result<(), Error> {
             min_qual,
             threads,
         } => {
-            if *concat_fasta && matches!(*seq_type, HashType::DNA | HashType::PDB) {
+            if *concat_fasta && matches!(*seq_type, HashType::DNA) {
                 panic!("--concat-fasta currently only supported with --seq-type aa");
             }
 
-            // An extra thread is needed for the writer. This doesn't 'overuse' CPU
-            check_and_set_threads(*threads + 1);
+            set_threads_with_writer(*threads);
 
             // Read input
             log::info!("Getting input files");
@@ -286,8 +284,6 @@ pub fn main() -> Result<(), Error> {
                 output,
                 &input_files,
                 *concat_fasta,
-                #[cfg(feature = "3di")]
-                *convert_pdb,
                 &kmers,
                 sketch_bins,
                 &seq_type,
@@ -306,15 +302,23 @@ pub fn main() -> Result<(), Error> {
             ref_db,
             query_db,
             output,
-            mut knn,
+            knn,
             subset,
             kmer,
             ani,
             threads,
-            completeness_file,
+            ref_completeness_file,
+            query_completeness_file,
             completeness_cutoff,
         } => {
-            check_and_set_threads(*threads);
+            if knn.is_none() {
+                // Dense path streams output via an internal writer thread running
+                // concurrently with compute (mirrors Sketch/Append/Inverted Build/Query).
+                set_threads_with_writer(*threads);
+            } else {
+                // Sparse/kNN path: unchanged, single-shot write, no writer thread.
+                check_and_set_threads(*threads);
+            }
 
             let mut output_file = set_ostream(output);
 
@@ -332,18 +336,12 @@ pub fn main() -> Result<(), Error> {
             }
             log::info!("Read reference sketches:\n{references:?}");
             let n = references.number_samples_loaded();
-            if let Some(nn) = knn {
-                if nn >= n {
-                    log::warn!("knn={nn} is higher than number of samples={n}");
-                    knn = Some(n - 1);
-                }
-            }
-            // Read in completeness (parallel implementation)
-            let completeness_vec: Option<Vec<f64>> = if let Some(file_path) = completeness_file {
-                Some(read_completeness_file(file_path, &references)?)
-            } else {
-                None
-            };
+            let ref_completeness_vec: Option<Vec<f64>> =
+                if let Some(file_path) = ref_completeness_file {
+                    Some(read_completeness_file(file_path, &references)?)
+                } else {
+                    None
+                };
 
             let dist_type = set_k(&references, *kmer, *ani).unwrap_or_else(|e| {
                 panic!("Error setting k size: {e}");
@@ -351,12 +349,17 @@ pub fn main() -> Result<(), Error> {
 
             // Read queries if supplied. Note no subsetting here
             let queries = if let Some(query_db_name) = query_db {
-                let mut queries = MultiSketch::load_metadata(query_db_name).unwrap_or_else(|_| {
-                    panic!("Could not read sketch metadata from {query_db_name}.skm")
-                });
-                log::info!("Loading query sketch data from {query_db_name}.skd");
-                queries.read_sketch_data(query_db_name);
+                log::info!("Loading query sketches from {query_db_name}.skm/.skd");
+                let queries = MultiSketch::load(query_db_name)
+                    .unwrap_or_else(|_| panic!("Could not read sketch data from {query_db_name}"));
                 log::info!("Read query sketches:\n{queries:?}");
+                if references.is_legacy_format() != queries.is_legacy_format() {
+                    bail!(
+                        "Cannot compare reference and query databases with different sketch generations (reference is_legacy={}, query is_legacy={}): legacy (pre-v0.4) and new-format databases use incompatible bin-packing schemes and cannot be directly compared. Please re-sketch both databases with the current version.",
+                        references.is_legacy_format(),
+                        queries.is_legacy_format()
+                    );
+                }
                 Some(queries)
             } else {
                 None
@@ -369,20 +372,24 @@ pub fn main() -> Result<(), Error> {
                         None => {
                             // Self mode (dense)
                             log::info!("Calculating all ref vs ref distances");
-                            let distances = self_dists_all(
+                            log::info!("Streaming out in long matrix form");
+                            self_dists_all_stream(
+                                &mut output_file,
                                 &references,
                                 n,
                                 dist_type,
                                 args.quiet,
-                                completeness_vec.as_ref(),
+                                ref_completeness_vec.as_ref(),
                                 *completeness_cutoff,
-                            );
-                            log::info!("Writing out in long matrix form");
-                            write!(output_file, "{distances}")
-                                .expect("Error writing output distances");
+                                *threads,
+                            )?;
                         }
-                        Some(nn) => {
-                            // Self mode (sparse)
+                        Some(mut nn) => {
+                            // Self mode (sparse): a genome cannot be its own neighbour
+                            if nn >= n {
+                                log::warn!("knn={nn} is higher than number of samples={n}");
+                                nn = n - 1;
+                            }
                             log::info!("Calculating sparse ref vs ref distances with {nn} nearest neighbours");
                             let distances = self_dists_knn(
                                 &references,
@@ -390,7 +397,7 @@ pub fn main() -> Result<(), Error> {
                                 nn,
                                 dist_type,
                                 args.quiet,
-                                completeness_vec.as_ref(),
+                                ref_completeness_vec.as_ref(),
                                 *completeness_cutoff,
                             );
 
@@ -401,23 +408,59 @@ pub fn main() -> Result<(), Error> {
                     }
                 }
                 Some(query_db) => {
-                    // Ref v query mode
-                    log::info!("Calculating all ref vs query distances");
-
-                    let nq = query_db.number_samples_loaded();
-                    let distances = self_query_dists_all(
-                        &references,
-                        &query_db,
-                        n,
-                        nq,
-                        dist_type,
-                        args.quiet,
-                        completeness_vec.as_ref(),
-                        *completeness_cutoff,
-                    );
-
-                    log::info!("Writing out in long matrix form");
-                    write!(output_file, "{distances}").expect("Error writing output distances");
+                    let query_completeness_vec: Option<Vec<f64>> =
+                        if let Some(file_path) = query_completeness_file {
+                            Some(read_completeness_file(file_path, &query_db)?)
+                        } else {
+                            None
+                        };
+                    let n_query = query_db.number_samples_loaded();
+                    match knn {
+                        Some(mut nn) => {
+                            // Cross-query mode: query genomes never overlap ref genomes, so knn=n is valid
+                            if nn > n {
+                                log::warn!(
+                                    "knn={nn} is higher than number of reference samples={n}"
+                                );
+                                nn = n;
+                            }
+                            // Cross-query mode (sparse kNN)
+                            log::info!("Calculating sparse ref vs query distances with {nn} nearest neighbours");
+                            let distances = cross_dists_knn(
+                                &references,
+                                &query_db,
+                                n,
+                                n_query,
+                                nn,
+                                dist_type,
+                                args.quiet,
+                                ref_completeness_vec.as_ref(),
+                                query_completeness_vec.as_ref(),
+                                *completeness_cutoff,
+                            );
+                            log::info!("Writing out in sparse matrix form");
+                            write!(output_file, "{distances}")
+                                .expect("Error writing output distances");
+                        }
+                        None => {
+                            // Cross-query mode (dense, all pairs)
+                            log::info!("Calculating all ref vs query distances");
+                            log::info!("Streaming out in long matrix form");
+                            cross_dists_all_stream(
+                                &mut output_file,
+                                &references,
+                                &query_db,
+                                n,
+                                n_query,
+                                dist_type,
+                                args.quiet,
+                                ref_completeness_vec.as_ref(),
+                                query_completeness_vec.as_ref(),
+                                *completeness_cutoff,
+                                *threads,
+                            )?;
+                        }
+                    }
                 }
             }
             Ok(())
@@ -440,6 +483,9 @@ pub fn main() -> Result<(), Error> {
             if !sketches1.is_compatible_with(&sketches2) {
                 panic!("Databases are not compatible for merging.")
             }
+            if sketches1.is_legacy_format() {
+                log::warn!("Merging legacy-format (pre-v0.4) sketch databases; distances calculated against the result will use legacy mode. Resketching advised.");
+            }
 
             log::info!("Merging metadata to {output}.skm");
             let merged_sketch = sketches1.merge_sketches(&sketches2);
@@ -457,8 +503,8 @@ pub fn main() -> Result<(), Error> {
                 seq_files,
                 file_list,
                 output,
-                write_skq,
-                species_names,
+                no_write_skq,
+                phylo_clusters,
                 metadata,
                 single_strand,
                 min_count,
@@ -467,8 +513,7 @@ pub fn main() -> Result<(), Error> {
                 sketch_size,
                 kmer_length,
             } => {
-                // An extra thread is needed for the writer
-                check_and_set_threads(*threads + 1);
+                set_threads_with_writer(*threads);
 
                 // Get input files
                 log::info!("Getting input files");
@@ -481,36 +526,36 @@ pub fn main() -> Result<(), Error> {
                     differentsamples.insert(i.0.clone());
                 }
 
-                // Reordering by species, or default
-                let (file_order, map_names_labels) = if let Some(species_name_file) = species_names
-                {
-                    reorder_input_files(&input_files, species_name_file)
-                } else {
-                    // Check first if there are repeated samples
-
-                    let tmpnamesset = input_files
-                        .iter()
-                        .map(|x| x.0.clone())
-                        .collect::<HashSet<String>>();
-                    if tmpnamesset.len() == input_files.len() {
-                        ((0..input_files.len()).collect(), None)
+                // Reordering by phylogenetic cluster, or default
+                let (file_order, map_names_labels) =
+                    if let Some(phylo_clusters_file) = phylo_clusters {
+                        reorder_input_files(&input_files, phylo_clusters_file)
                     } else {
-                        let mut tmpoutvec: Vec<usize> = vec![0; input_files.len()];
-                        let mut tmpmap: HashMap<String, usize> = HashMap::new();
+                        // Check first if there are repeated samples
 
-                        for (i, name) in tmpnamesset.iter().enumerate() {
-                            tmpmap.insert(name.clone(), i);
+                        let tmpnamesset = input_files
+                            .iter()
+                            .map(|x| x.0.clone())
+                            .collect::<HashSet<String>>();
+                        if tmpnamesset.len() == input_files.len() {
+                            ((0..input_files.len()).collect(), None)
+                        } else {
+                            let mut tmpoutvec: Vec<usize> = vec![0; input_files.len()];
+                            let mut tmpmap: HashMap<String, usize> = HashMap::new();
+
+                            for (i, name) in tmpnamesset.iter().enumerate() {
+                                tmpmap.insert(name.clone(), i);
+                            }
+                            for i in 0..tmpoutvec.len() {
+                                tmpoutvec[i] = tmpmap[&input_files[i].0];
+                            }
+
+                            (tmpoutvec, None)
                         }
-                        for i in 0..tmpoutvec.len() {
-                            tmpoutvec[i] = tmpmap[&input_files[i].0];
-                        }
+                    };
 
-                        (tmpoutvec, None)
-                    }
-                };
-
-                // If species labels were provided, create the list of them
-                let species_labels_vec = if let Some(themaplabels) = map_names_labels {
+                // If phylogenetic cluster labels were provided, create the list of them
+                let phylo_cluster_labels = if let Some(themaplabels) = map_names_labels {
                     let mut tmpvec: Vec<String> = vec!["".to_string(); differentsamples.len()];
                     file_order
                         .iter()
@@ -524,24 +569,26 @@ pub fn main() -> Result<(), Error> {
                     None
                 };
 
-                // Parse metadata, if any
-                let metadata_vec;
-                if let Some(metadata_file) = metadata {
-                    let tmpdict = parse_metadata_info(metadata_file);
+                // Align metadata with the same sample order as the index.
+                let sample_metadata = parse_metadata_info(
+                    metadata.as_deref(),
+                    input_files.iter().map(|(name, _)| name.as_str()),
+                )?;
+                let metadata_vec = sample_metadata.map(|sample_metadata| {
                     let mut tmpvec: Vec<String> = vec!["".to_string(); differentsamples.len()];
                     file_order
                         .iter()
                         .zip(&input_files)
-                        .for_each(|(idx, (name, _))| tmpvec[*idx] = tmpdict[name].clone());
-                    metadata_vec = Some(tmpvec);
-                } else {
-                    metadata_vec = None;
-                };
+                        .for_each(|(idx, (name, _))| {
+                            tmpvec[*idx] = sample_metadata[name].clone();
+                        });
+                    tmpvec
+                });
 
-                let skq_file = if *write_skq {
-                    Some(format!("{output}.skq"))
-                } else {
+                let skq_file = if *no_write_skq {
                     None
+                } else {
+                    Some(format!("{output}.skq"))
                 };
 
                 let rc = !*single_strand;
@@ -558,7 +605,7 @@ pub fn main() -> Result<(), Error> {
                     *min_qual,
                     args.quiet,
                     &metadata_vec,
-                    &species_labels_vec,
+                    &phylo_cluster_labels,
                 );
                 inverted.save(output)?;
                 log::info!("Index info:\n{inverted:?}");
@@ -570,85 +617,43 @@ pub fn main() -> Result<(), Error> {
                 file_list,
                 output,
                 query_type,
+                metadata,
+                suppress_metadata,
                 min_count,
                 min_qual,
                 threads,
             } => {
                 let mut output_file = set_ostream(output);
-                let inverted_index = Inverted::load(strip_sketch_extension(ski))?;
-                log::info!("Read inverted index:\n{inverted_index:?}");
 
                 // Get input files
                 log::info!("Getting input queries");
                 let input_files: Vec<(String, Vec<String>)> = get_input_list(file_list, seq_files);
                 log::info!("Parsed {} samples in input query list", input_files.len());
+                let query_metadata = parse_metadata_info(
+                    metadata.as_deref(),
+                    input_files.iter().map(|(name, _)| name.as_str()),
+                )?;
+                let inverted_index = Inverted::load(
+                    strip_sketch_extension(ski),
+                    query_metadata,
+                    *suppress_metadata,
+                )?;
+                log::info!("Read inverted index:\n{inverted_index:?}");
 
                 log::info!("Sketching input queries");
-                check_and_set_threads(*threads + 1); // Writer thread
+                set_threads_with_writer(*threads); // Writer thread
                 let (queries, query_names) =
                     inverted_index.sketch_queries(&input_files, *min_count, *min_qual, args.quiet);
 
                 log::info!("Running queries in mode: {query_type}");
-                // Header
-                write!(output_file, "Query")?;
-                if *query_type == InvertedQueryType::MatchCount {
-                    for name in inverted_index.sample_names() {
-                        write!(output_file, "\t{name}")?;
-                    }
-                    writeln!(output_file)?;
-                } else {
-                    writeln!(output_file, "\tMatches")?;
-                }
-
-                // Query loop (parallelised)
-                let (tx, rx) = mpsc::channel();
-                let percent = false;
-                let progress_bar = get_progress_bar(queries.len(), percent, args.quiet);
-                rayon::scope(|s| {
-                    s.spawn(|_| {
-                        queries
-                            .par_iter()
-                            .progress_with(progress_bar)
-                            .zip(query_names)
-                            .map(|(q, q_name)| match query_type {
-                                InvertedQueryType::MatchCount => {
-                                    (q_name, inverted_index.query_against_inverted_index(q))
-                                }
-                                InvertedQueryType::AllBins => {
-                                    (q_name, inverted_index.all_shared_bins(q))
-                                }
-                                InvertedQueryType::AnyBins => {
-                                    (q_name, inverted_index.any_shared_bins(q))
-                                }
-                            })
-                            .for_each_with(tx, |tx, dists| {
-                                let _ = tx.send(dists);
-                            });
-                    });
-                });
-                for (q_name, dist) in rx {
-                    write!(output_file, "{q_name}")?;
-                    if *query_type == InvertedQueryType::MatchCount {
-                        for distance in dist {
-                            write!(output_file, "\t{distance}")?;
-                        }
-                    } else if !dist.is_empty() {
-                        write!(
-                            output_file,
-                            "\t{}",
-                            inverted_index.sample_at(dist[0] as usize)
-                        )?;
-                        for r_name in dist
-                            .iter()
-                            .skip(1)
-                            .map(|idx| inverted_index.sample_at(*idx as usize))
-                        {
-                            write!(output_file, ",{r_name}")?;
-                        }
-                    }
-                    writeln!(output_file)?;
-                }
-                Ok(())
+                inverted_index.query_stream(
+                    &mut output_file,
+                    &queries,
+                    &query_names,
+                    query_type,
+                    *threads,
+                    args.quiet,
+                )
             }
             InvertedCommands::Precluster {
                 ski,
@@ -658,7 +663,7 @@ pub fn main() -> Result<(), Error> {
                 mut knn,
                 ani,
                 threads,
-                completeness_file,
+                ref_completeness_file,
                 completeness_cutoff,
                 retain_unmatched,
             } => {
@@ -666,19 +671,18 @@ pub fn main() -> Result<(), Error> {
 
                 // Load the inverted index
                 let input_prefix = strip_sketch_extension(ski);
-                let inverted_index = Inverted::load(input_prefix)?;
+                let inverted_index = Inverted::load(input_prefix, None, false)?;
 
                 // Two mutually exclusive modes
                 if *count {
-                    // For count, count the total number of pairs prefilter yields
-                    // Note this can be high memory and relatively long running (~90m and 50Gb for 661k samples, 32 threads)
-                    let prefilter_pairs = inverted_index.any_shared_bin_list(args.quiet);
+                    let prefilter_pairs = inverted_index.count_prefilter_pairs(args.quiet);
+                    let n_samples = inverted_index.n_samples() as u64;
+                    let maximum_pairs = n_samples * n_samples.saturating_sub(1) / 2;
                     println!(
-                        "Identified {} prefilter pairs from a max of {}",
-                        prefilter_pairs.len(),
-                        inverted_index.sample_names().len()
-                            * (inverted_index.sample_names().len() - 1)
-                            / 2
+                        "Identified {} prefilter pairs from a max of {} ({:.1}%)",
+                        prefilter_pairs,
+                        maximum_pairs,
+                        100.0 * prefilter_pairs as f64 / maximum_pairs as f64,
                     );
                 } else if let Some(ref_db_input) = skd {
                     let mut output_file = set_ostream(output);
@@ -700,12 +704,10 @@ pub fn main() -> Result<(), Error> {
 
                     // Load the .skd/.skm
                     let ref_db_name = utils::strip_sketch_extension(ref_db_input);
-                    let mut references =
-                        MultiSketch::load_metadata(ref_db_name).unwrap_or_else(|_| {
-                            panic!("Could not read sketch metadata from {ref_db_name}.skm")
-                        });
-                    log::info!("Loading sketch data from {ref_db_name}.skd");
-                    references.read_sketch_data(ref_db_name);
+                    log::info!("Loading reference sketches from {ref_db_name}.skm/.skd");
+                    let references = MultiSketch::load(ref_db_name).unwrap_or_else(|_| {
+                        panic!("Could not read sketch data from {ref_db_name}")
+                    });
                     log::info!("Read reference sketches:\n{references:?}");
                     let n = references.number_samples_loaded();
                     if knn >= n {
@@ -720,9 +722,8 @@ pub fn main() -> Result<(), Error> {
                         panic!("K-mer size {kmer} used for .ski not found in .skd: {e}");
                     });
 
-                    // Read in completeness (parallel implementation)
-                    let completeness_vec: Option<Vec<f64>> =
-                        if let Some(file_path) = completeness_file {
+                    let ref_completeness_vec: Option<Vec<f64>> =
+                        if let Some(file_path) = ref_completeness_file {
                             Some(read_completeness_file(file_path, &references)?)
                         } else {
                             None
@@ -748,7 +749,7 @@ pub fn main() -> Result<(), Error> {
                         knn,
                         dist_type,
                         args.quiet,
-                        completeness_vec.as_ref(),
+                        ref_completeness_vec.as_ref(),
                         *completeness_cutoff,
                         retain_unmatched,
                     );
@@ -774,8 +775,7 @@ pub fn main() -> Result<(), Error> {
             threads,
             level,
         } => {
-            // An extra thread is needed for the writer. This doesn't 'overuse' CPU
-            check_and_set_threads(*threads + 1);
+            set_threads_with_writer(*threads);
             //get input files
             log::info!("Getting input files");
             let input_files: Vec<(String, Vec<String>)> = get_input_list(file_list, seq_files);
@@ -794,7 +794,7 @@ pub fn main() -> Result<(), Error> {
             let rc = !*single_strand;
             let sketch_size = db_metadata.sketch_size;
             let seq_type = db_metadata.get_hash_type();
-            if *concat_fasta && matches!(*seq_type, HashType::DNA | HashType::PDB) {
+            if *concat_fasta && matches!(*seq_type, HashType::DNA) {
                 panic!("--concat-fasta currently only supported with --seq-type aa");
             }
 
@@ -816,8 +816,6 @@ pub fn main() -> Result<(), Error> {
                 output,
                 &input_files,
                 *concat_fasta,
-                #[cfg(feature = "3di")]
-                false,
                 kmers,
                 sketch_size,
                 &seq_type,
@@ -867,12 +865,14 @@ pub fn main() -> Result<(), Error> {
             let mut sketches: MultiSketch = MultiSketch::load_metadata(ref_db)
                 .unwrap_or_else(|_| panic!("Could not read sketch metadata from {ref_db}.skm"));
 
-            // write new .skm
-            sketches.remove_metadata(output_file, &ids)?;
-
-            // remove samples from .skd file
+            // Remove samples from the .skd file first: this reads positions from
+            // the original (pre-filter) name_map/sketch count, which
+            // remove_metadata below would otherwise mutate out from under it.
             log::info!("Remove genomes and writing output");
             sketches.remove_genomes(ref_db, output_file, &ids)?;
+
+            // write new .skm
+            sketches.remove_metadata(output_file, &ids)?;
 
             log::info!("Finished writing filtered sketch data to {output_file}");
 
@@ -885,7 +885,7 @@ pub fn main() -> Result<(), Error> {
         } => {
             if skm_file.ends_with(".ski") {
                 let ski_file = &skm_file[0..skm_file.len() - 4];
-                let index = Inverted::load(ski_file).unwrap_or_else(|err| {
+                let index = Inverted::load(ski_file, None, false).unwrap_or_else(|err| {
                     println!("Read error: {err}");
                     panic!("Could not read inverted index from {ski_file}.ski")
                 });
@@ -996,7 +996,8 @@ fn select_ranked_matches(matches: &[(u32, usize)], nouts: usize) -> Vec<(u32, us
 impl SketchlibData {
     /// Constructor of the SketchlibData struct
     pub fn new(skifile: web_sys::File) -> Self {
-        let inverted_index = Inverted::load(&skifile).expect("Failed loading Sketchlib index");
+        let inverted_index =
+            Inverted::load(&skifile, None, false).expect("Failed loading Sketchlib index");
 
         logw(
             format!("Read inverted index:\n{inverted_index:?}").as_str(),

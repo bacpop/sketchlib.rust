@@ -1,0 +1,47 @@
+cff-version: 1.2.0
+message: If you use this software, please cite both the article from preferred-citation and the software itself.
+authors:
+  - family-names: "von Wachsmann"
+    given-names: "Johanna"
+  - family-names: "Lorenz"
+    given-names: "Leonie J."
+  - family-names: "Russell"
+    given-names: "Matthew J."
+  - family-names: "Gurbich"
+    given-names: "Tatiana A."
+  - family-names: "Rodríguez-Bouza"
+    given-names: "Víctor"
+  - family-names: "Horsfield"
+    given-names: "Samuel T."
+  - family-names: "Lees"
+    given-names: "John A."
+  - family-names: "Finn"
+    given-names: "Robert D."
+title: sketchlib.rust
+version: 0.2.4
+url: https://github.com/bacpop/sketchlib.rust/
+date-released: '2025-08-14'
+preferred-citation:
+  authors:
+    - family-names: "von Wachsmann"
+      given-names: "Johanna"
+    - family-names: "Lorenz"
+      given-names: "Leonie J."
+    - family-names: "Russell"
+      given-names: "Matthew J."
+    - family-names: "Gurbich"
+      given-names: "Tatiana A."
+    - family-names: "Rodríguez-Bouza"
+      given-names: "Víctor"
+    - family-names: "Horsfield"
+      given-names: "Samuel T."
+    - family-names: "Lees"
+      given-names: "John A."
+    - family-names: "Finn"
+      given-names: "Robert D."
+  title: Rapid and consistent clustering of millions of genomes highlights the diversity of prokaryotic life
+  type: article
+  journal: "bioRxiv"
+  year: 2025
+  doi: "10.64898/2025.12.30.695181"
+  url: "https://doi.org/10.64898/2025.12.30.695181"

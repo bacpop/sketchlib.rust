@@ -85,6 +85,18 @@ pub fn check_and_set_threads(threads: usize) {
         .unwrap();
 }
 
+/// Sets the global rayon thread pool size for operations that spawn an internal
+/// writer thread (sketching, and appending to an existing sketch database).
+///
+/// Reserves one extra thread for the writer so that `threads` workers remain
+/// available for compute; equivalent to `check_and_set_threads(threads + 1)`.
+/// Callers embedding this crate as a library (rather than via the CLI) should call
+/// this before sketching/appending, and plain [`check_and_set_threads`] before
+/// distance/query/delete operations that don't spawn a writer.
+pub fn set_threads_with_writer(threads: usize) {
+    check_and_set_threads(threads + 1);
+}
+
 /// Options that apply to all subcommands
 #[derive(Parser)]
 #[command(author, version, about, long_about = None)]
@@ -140,11 +152,6 @@ pub enum Commands {
         #[arg(long, default_value_t = false)]
         concat_fasta: bool,
 
-        /// Input files are .pdb, convert them to 3Di first
-        #[cfg(feature = "3di")]
-        #[arg(long, default_value_t = false)]
-        convert_pdb: bool,
-
         /// Output prefix
         #[arg(short)]
         output: String,
@@ -196,8 +203,8 @@ pub enum Commands {
         #[arg(short)]
         output: Option<String>,
 
-        /// Calculate sparse distances with k nearest-neighbours
-        #[arg(long, group = "query")]
+        /// Calculate sparse distances with k nearest-neighbours (ref-vs-ref or ref-vs-query)
+        #[arg(long)]
         knn: Option<usize>,
 
         /// Sample names to analyse
@@ -216,9 +223,14 @@ pub enum Commands {
         #[arg(long, value_parser = valid_cpus, default_value_t = 1)]
         threads: usize,
 
-        /// File listing sample and completeness estimate 0.0-1.0 (tab separated)
+        /// File listing reference sample completeness estimates 0.0-1.0 (tab separated: `genome_id<tab>completeness`)
         #[arg(long)]
-        completeness_file: Option<String>,
+        ref_completeness_file: Option<String>,
+
+        /// File listing query sample completeness estimates 0.0-1.0 (tab separated: `genome_id<tab>completeness`).
+        /// Only used in cross-query mode (when a query database is provided).
+        #[arg(long)]
+        query_completeness_file: Option<String>,
 
         /// minimum completeness for a sample to be corrected but the completeness correction
         #[arg(long, default_value_t = 0.64)]
@@ -334,15 +346,17 @@ pub enum InvertedCommands {
         #[arg(required = true, short)]
         output: String,
 
-        /// Also write an .skq file, which is needed by 'precluster' mode
+        /// Don't write the .skq file (needed by 'precluster' mode, not 'query' mode)
         #[arg(long)]
-        write_skq: bool,
+        no_write_skq: bool,
 
-        /// File listing species names, or clusters, for phylogenetic ordering
+        /// Phylogenetic cluster labels used to order related samples together
+        /// No header, tab-separated: sample name \t cluster
         #[arg(long)]
-        species_names: Option<String>,
+        phylo_clusters: Option<String>,
 
-        /// File listing species names, or clusters, for phylogenetic ordering
+        /// Additional data to attach to sample names, usable in outputs
+        /// No header, tab-separated: sample name \t metadata
         #[arg(long)]
         metadata: Option<String>,
 
@@ -393,6 +407,14 @@ pub enum InvertedCommands {
         #[arg(long, value_enum, default_value_t = InvertedQueryType::MatchCount)]
         query_type: InvertedQueryType,
 
+        /// Query metadata: no header, tab-separated sample name and metadata
+        #[arg(long)]
+        metadata: Option<String>,
+
+        /// Omit query and reference metadata from output
+        #[arg(long)]
+        suppress_metadata: bool,
+
         /// Minimum k-mer count (with reads)
         #[arg(long, default_value_t = DEFAULT_MINCOUNT)]
         min_count: u16,
@@ -425,7 +447,7 @@ pub enum InvertedCommands {
         #[arg(short)]
         output: Option<String>,
 
-        /// Do not run analysis, only return the number of comparisons
+        /// Do not run analysis, only return the number of comparisons passing the prefilter
         #[arg(long, group = "mode")]
         count: bool,
 
@@ -441,9 +463,9 @@ pub enum InvertedCommands {
         #[arg(long, value_parser = valid_cpus, default_value_t = 1)]
         threads: usize,
 
-        /// Completeness file
+        /// File listing sample completeness estimates 0.0-1.0 (tab separated: `genome_id<tab>completeness`)
         #[arg(long)]
-        completeness_file: Option<String>,
+        ref_completeness_file: Option<String>,
 
         /// minimum completeness for a sample to be corrected but the completeness correction
         #[arg(long, default_value_t = 0.64)]

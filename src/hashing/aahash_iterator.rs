@@ -1,6 +1,4 @@
 //! Functions to support `aaHash` generation over sequences
-#[cfg(not(target_family = "wasm"))]
-use needletail::parse_fastx_file;
 
 use std::cmp::Ordering;
 
@@ -32,16 +30,19 @@ pub struct AaHashIterator {
 }
 
 impl RollHash for AaHashIterator {
-    fn set_k(&mut self, k: usize) {
+    fn set_k(&mut self, k: usize) -> anyhow::Result<()> {
         self.k = k;
         if let Some(new_it) = Self::new_iterator(0, &self.level, &self.seq, k) {
             self.fh = new_it.0;
             self.index = new_it.1;
+            Ok(())
         } else {
-            panic!(
-                "K-mer larger than smallest valid sequence, which is:\n{}",
-                std::str::from_utf8(&self.seq).unwrap()
-            );
+            let seq_str = std::str::from_utf8(&self.seq).unwrap_or("<not a valid UTF-8 string>");
+            Err(anyhow::anyhow!(
+                "K-mer size {} larger than smallest valid sequence {}",
+                k,
+                seq_str
+            ))
         }
     }
 
@@ -80,24 +81,26 @@ impl AaHashIterator {
         }
     }
 
-    /// Create a new aaHash iterator from a fasta file, at the set comparison level
-    pub fn new(files: &[String], level: AaLevel, concat_fasta: bool) -> Vec<Self> {
+    /// Create a new aaHash iterator from a fastX reader, at the set comparison level
+    pub fn new<I: Iterator<Item = (Vec<u8>, Option<Vec<u8>>)>>(
+        readers: &mut [I],
+        file: &String,
+        level: AaLevel,
+        concat_fasta: bool,
+    ) -> Vec<Self> {
         let mut hash_vec = Vec::new();
 
         // Read sequence into memory (as we go through multiple times)
         log::debug!("Preprocessing sequence");
         let mut seq_hash_it = Self::default(level.clone());
-        for file in files.iter() {
-            let mut reader =
-                parse_fastx_file(file).unwrap_or_else(|_| panic!("Invalid path/file: {file}"));
+        for reader in readers.iter_mut() {
             loop {
                 let record_read = reader.next();
                 if let Some(record) = record_read {
-                    let seqrec = record.expect("Invalid FASTA/Q record");
-                    if seqrec.qual().is_some() {
+                    if record.1.is_some() {
                         panic!("Unexpected quality information with AA sequences in {file}. Correct sequence type set?");
                     } else {
-                        for aa in seqrec.seq().iter() {
+                        for aa in record.0.iter() {
                             if valid_aa(*aa) {
                                 seq_hash_it.seq.push(*aa)
                             } else {
@@ -121,18 +124,6 @@ impl AaHashIterator {
             hash_vec.push(seq_hash_it);
         }
         hash_vec
-    }
-
-    /// Create a new iterator from a 3di embedding file of a structure
-    pub fn from_3di_file(files: &[String]) -> Vec<Self> {
-        Self::new(files, AaLevel::Level1, false)
-    }
-
-    /// Create a new iterator from a 3di embedding string of a structure
-    pub fn from_3di_string(sequence: String) -> Vec<Self> {
-        let mut hash_it = Self::default(AaLevel::Level1);
-        hash_it.seq = sequence.into_bytes();
-        vec![hash_it]
     }
 
     fn new_iterator(
