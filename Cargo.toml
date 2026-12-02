@@ -80,7 +80,6 @@ arrayref = "0.3"
 num-traits = "0.2"
 # logging
 log = "0.4"
-simple_logger = { version = "4", features = ["stderr"] }
 indicatif = { version = "0.17", features = ["rayon", "improved_unicode"]}
 # cli
 clap = { version = "4.5", features = ["derive"] }

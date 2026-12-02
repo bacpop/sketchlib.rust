@@ -2,9 +2,11 @@
 //! index of multiple sketches
 #[cfg(target_family = "wasm")]
 use std::fmt;
+#[cfg(not(target_family = "wasm"))]
 use std::sync::mpsc;
 #[cfg(not(target_family = "wasm"))]
 use std::{cmp, fmt};
+#[cfg(not(target_family = "wasm"))]
 use std::{fmt::Write as FmtWrite, io::Write as IoWrite};
 
 #[cfg(not(target_family = "wasm"))]
@@ -23,6 +25,9 @@ use super::hashing::{
     bloom_filter::KmerFilter, nthash_iterator::NtHashIterator, HashType, RollHash,
 };
 #[cfg(not(target_family = "wasm"))]
+use crate::cli::InvertedQueryType;
+use crate::io::normalise_metadata;
+#[cfg(not(target_family = "wasm"))]
 use crate::io::InputFastx;
 use crate::sketch::multisketch::{parse_version, MIN_SKETCH_VERSION};
 #[cfg(target_family = "wasm")]
@@ -30,18 +35,16 @@ use crate::sketch::Sketch;
 #[cfg(not(target_family = "wasm"))]
 use crate::sketch::{sketch_datafile::SketchArrayWriter, Sketch};
 use crate::utils::get_progress_bar;
-use crate::{cli::InvertedQueryType, io::normalise_metadata};
 use anyhow::{bail, Context, Error};
 use std::fs::File;
 use std::io::{BufReader, BufWriter};
 
 #[cfg(target_family = "wasm")]
-use crate::logw;
-#[cfg(target_family = "wasm")]
 use wasm_bindgen_file_reader::WebSysFile;
 
 type InvSketches = (Vec<Vec<u16>>, Vec<String>);
 
+#[cfg(not(target_family = "wasm"))]
 fn append_sample(output: &mut String, name: &str, metadata: Option<&str>) {
     output.push_str(name);
     if let Some(metadata) = metadata {
@@ -214,6 +217,7 @@ impl Inverted {
         &self.sample_names[idx]
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn metadata_at(&self, idx: usize) -> Option<&str> {
         self.metadata.as_ref().map(|values| values[idx].as_str())
     }
@@ -230,6 +234,7 @@ impl Inverted {
     }
 
     /// Compute and format query rows in parallel while the caller writes them.
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn query_stream<W: IoWrite + Send>(
         &self,
         writer: &mut W,
@@ -340,7 +345,7 @@ impl Inverted {
         };
         #[cfg(target_family = "wasm")]
         let ski_file = {
-            logw("Loading inverted index", Some("info"));
+            log::info!("Loading inverted index");
             BufReader::new(WebSysFile::new(file.clone()))
         };
         let decompress_reader = snap::read::FrameDecoder::new(ski_file);
@@ -603,8 +608,11 @@ impl Inverted {
         _quiet: bool,
         proportion_reads: Option<f64>,
     ) -> InvSketches {
+        let (mut records_readers, reads) =
+            crate::wasm::fastx::sample_records(input_files, proportion_reads);
         let mut hash_its: Vec<Box<dyn RollHash>> = match seq_type {
-            HashType::DNA => NtHashIterator::new(input_files, k, rc, min_qual, proportion_reads)
+            HashType::DNA => NtHashIterator::new(&mut records_readers, k, rc, min_qual, reads)
+                .expect("could not hash the query")
                 .into_iter()
                 .map(|it| Box::new(it) as Box<dyn RollHash>)
                 .collect(),
@@ -627,7 +635,7 @@ impl Inverted {
             let (signs, densified) =
                 Sketch::get_signs(&mut **hash_it, k, &mut read_filter, sketch_size).unwrap();
             if densified {
-                logw("The query was densified", Some("trace"));
+                log::trace!("The query was densified");
             }
 
             let mut sketch_results = vec![Vec::new(); 1];
