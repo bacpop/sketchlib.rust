@@ -150,74 +150,48 @@
 #![warn(missing_docs)]
 #![allow(clippy::too_many_arguments)]
 
-#[cfg(not(target_family = "wasm"))]
-use std::io::Write;
-#[cfg(not(target_family = "wasm"))]
-use std::time::Instant;
-
 #[macro_use]
 extern crate arrayref;
 extern crate num_cpus;
-#[cfg(not(target_family = "wasm"))]
-use anyhow::bail;
 use anyhow::Error;
 
 pub mod cli;
-#[cfg(not(target_family = "wasm"))]
-use crate::cli::*;
-
-#[cfg(not(target_family = "wasm"))]
-use crate::hashing::HashType;
-
-#[cfg(not(target_family = "wasm"))]
-use hashbrown::{HashMap, HashSet};
-
-pub mod sketch;
-#[cfg(not(target_family = "wasm"))]
-use crate::sketch::multisketch::MultiSketch;
-#[cfg(not(target_family = "wasm"))]
-use crate::sketch::sketch_datafile::SketchArrayReader;
-#[cfg(not(target_family = "wasm"))]
-use crate::sketch::{num_bins, sketch_files};
-
-pub mod inverted;
-#[cfg(not(target_family = "wasm"))]
-use crate::inverted::Inverted;
-
 pub mod distances;
-#[cfg(not(target_family = "wasm"))]
-use crate::distances::*;
-
-pub mod io;
-
-#[cfg(not(target_family = "wasm"))]
-use crate::io::{
-    get_input_list, parse_kmers, parse_metadata_info, read_completeness_file, read_subset_names,
-    reorder_input_files, set_ostream,
-};
-
 pub mod hashing;
-
+pub mod inverted;
+pub mod io;
+pub mod sketch;
 pub mod utils;
-use crate::utils::get_progress_bar;
-#[cfg(not(target_family = "wasm"))]
-use crate::utils::strip_sketch_extension;
-pub use utils::save_sketch_data;
-
 #[cfg(any(target_family = "wasm", test))]
 pub mod wasm;
+
+use crate::utils::get_progress_bar;
+pub use utils::save_sketch_data;
 #[cfg(target_family = "wasm")]
 pub use wasm::{init_panic_hook, SketchlibData};
 
+// Used only by the command-line driver, `main`, below.
 #[cfg(not(target_family = "wasm"))]
-use std::fs::{File, OpenOptions};
-#[cfg(not(target_family = "wasm"))]
-use std::io::copy;
-
-#[cfg(not(target_family = "wasm"))]
-use std::io::BufRead;
-#[cfg(not(target_family = "wasm"))]
-use std::path::Path;
+use {
+    crate::cli::*,
+    crate::distances::*,
+    crate::hashing::HashType,
+    crate::inverted::Inverted,
+    crate::io::{
+        get_input_list, parse_kmers, parse_metadata_info, read_completeness_file,
+        read_subset_names, reorder_input_files, set_ostream,
+    },
+    crate::sketch::multisketch::MultiSketch,
+    crate::sketch::sketch_datafile::SketchArrayReader,
+    crate::sketch::{num_bins, sketch_files},
+    crate::utils::strip_sketch_extension,
+    anyhow::bail,
+    hashbrown::{HashMap, HashSet},
+    std::fs::{File, OpenOptions},
+    std::io::{copy, BufRead, Write},
+    std::path::Path,
+    std::time::Instant,
+};
 
 /// Default k-mer size for (genome) sketching
 pub const DEFAULT_KMER: usize = 21;
@@ -924,11 +898,4 @@ pub fn main() -> Result<(), Error> {
         );
     }
     result
-}
-
-// WASM implementation
-#[cfg(target_family = "wasm")]
-#[doc(hidden)]
-pub fn main() {
-    panic!("You've compiled sketchlib.rust for WebAssembly support, you cannot use it as a normal binary anymore!");
 }

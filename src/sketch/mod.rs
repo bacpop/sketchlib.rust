@@ -1,40 +1,27 @@
 //! Methods to sketch samples, save/load sketches
 use std::cmp::Ordering;
 use std::fmt;
-#[cfg(not(target_family = "wasm"))]
-use std::sync::mpsc;
 
 use aligned_vec::{AVec, ConstAlign};
-#[cfg(not(target_family = "wasm"))]
-use indicatif::ParallelProgressIterator;
-#[cfg(not(target_family = "wasm"))]
-use needletail::parse_fastx_file;
-#[cfg(not(target_family = "wasm"))]
-use needletail::parser::Format;
-#[cfg(not(target_family = "wasm"))]
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use super::hashing::{bloom_filter::KmerFilter, RollHash};
-
-#[cfg(not(target_family = "wasm"))]
-use super::hashing::nthash_iterator::NtHashIterator;
-use super::hashing::HashType;
-
-#[cfg(not(target_family = "wasm"))]
-use crate::hashing::aahash_iterator::AaHashIterator;
-#[cfg(not(target_family = "wasm"))]
-use crate::io::InputFastx;
-#[cfg(not(target_family = "wasm"))]
-use crate::io::NeedletailIterator;
-#[cfg(not(target_family = "wasm"))]
-use crate::utils::get_progress_bar;
+use super::hashing::{bloom_filter::KmerFilter, HashType, RollHash};
 
 pub mod multisketch;
-
 pub mod sketch_datafile;
+
+// Used only by `sketch_data` and `sketch_files`, below: native only.
 #[cfg(not(target_family = "wasm"))]
-use self::sketch_datafile::SketchArrayWriter;
+use {
+    self::sketch_datafile::SketchArrayWriter,
+    crate::hashing::{aahash_iterator::AaHashIterator, nthash_iterator::NtHashIterator},
+    crate::io::{InputFastx, NeedletailIterator},
+    crate::utils::get_progress_bar,
+    indicatif::ParallelProgressIterator,
+    needletail::{parse_fastx_file, parser::Format},
+    rayon::prelude::*,
+    std::sync::mpsc,
+};
 
 /// Bin bits (lowest of 64-bits to keep)
 pub const BIN_BITS: usize = 16;
