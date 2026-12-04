@@ -15,6 +15,9 @@ use regex::Regex;
 /// Wrapper type for the three fields in an rfile
 pub type InputFastx = (String, Vec<String>);
 
+#[cfg(not(target_arch = "wasm32"))]
+type FastxRecord = (Vec<u8>, Option<Vec<u8>>);
+
 /// Iterator for needletail records
 #[cfg(not(target_arch = "wasm32"))]
 pub struct NeedletailIterator {
@@ -31,14 +34,51 @@ impl NeedletailIterator {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Iterator for NeedletailIterator {
-    type Item = (Vec<u8>, Option<Vec<u8>>);
+    type Item = FastxRecord;
 
-    fn next(&mut self) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    fn next(&mut self) -> Option<FastxRecord> {
         let record = self.reader.next()?.expect("Invalid FASTA/Q record");
         let seq = record.seq();
         let qual = record.qual().map(|qual| qual.to_vec());
         Some((seq.to_vec(), qual))
     }
+}
+
+/// Open sequence files once, retaining the first record used for format detection.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn open_fastx_files(
+    files: &[String],
+) -> Result<(Vec<impl Iterator<Item = FastxRecord>>, bool), Error> {
+    let mut readers = Vec::with_capacity(files.len());
+    let mut reads = false;
+    for file in files {
+        let reader = match needletail::parse_fastx_file(file) {
+            Ok(reader) => reader,
+            Err(err) if err.kind == needletail::errors::ParseErrorKind::EmptyFile => continue,
+            Err(err) => return Err(err).with_context(|| format!("Unable to open {file}")),
+        };
+        let mut records = NeedletailIterator::new(reader);
+        let first = records.next();
+        reads |= first.as_ref().is_some_and(|record| record.1.is_some());
+        readers.push(first.into_iter().chain(records));
+    }
+    Ok((readers, reads))
+}
+
+/// Combine files for repeated sample names, preserving first-appearance order.
+pub fn group_input_samples(input: Vec<InputFastx>) -> Vec<InputFastx> {
+    let mut positions = HashMap::new();
+    let mut samples: Vec<InputFastx> = Vec::new();
+    for (name, mut files) in input {
+        if let Some(&index) = positions.get(&name) {
+            let sample: &mut InputFastx = &mut samples[index];
+            sample.1.append(&mut files);
+        } else {
+            positions.insert(name.clone(), samples.len());
+            samples.push((name, files));
+        }
+    }
+    samples
 }
 
 /// Given a list of input files, parses them into triples of name, filename and

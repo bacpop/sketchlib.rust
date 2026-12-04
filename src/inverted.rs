@@ -2,9 +2,9 @@
 //! index of multiple sketches
 #[cfg(target_arch = "wasm32")]
 use std::fmt;
-use std::sync::mpsc;
 #[cfg(not(target_arch = "wasm32"))]
-use std::{cmp, fmt};
+use std::fmt;
+use std::sync::mpsc;
 use std::{fmt::Write as FmtWrite, io::Write as IoWrite};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -13,22 +13,19 @@ extern crate needletail;
 #[cfg(target_arch = "wasm32")]
 use hashbrown::HashMap;
 #[cfg(not(target_arch = "wasm32"))]
-use hashbrown::{HashMap, HashSet};
+use hashbrown::HashMap;
 use indicatif::ParallelProgressIterator;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
-use super::hashing::{
-    bloom_filter::KmerFilter, nthash_iterator::NtHashIterator, HashType, RollHash,
-};
+use super::hashing::{bloom_filter::KmerFilter, nthash_iterator::NtHashIterator, HashType};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::io::InputFastx;
 use crate::sketch::multisketch::{parse_version, MIN_SKETCH_VERSION};
-#[cfg(target_arch = "wasm32")]
-use crate::sketch::Sketch;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::sketch::{sketch_datafile::SketchArrayWriter, Sketch};
+use crate::sketch::sketch_datafile::SketchArrayWriter;
+use crate::sketch::Sketch;
 use crate::utils::get_progress_bar;
 use crate::{cli::InvertedQueryType, io::normalise_metadata};
 use anyhow::{bail, Context, Error};
@@ -40,7 +37,12 @@ use crate::logw;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_file_reader::WebSysFile;
 
+#[cfg(target_arch = "wasm32")]
+use crate::hashing::RollHash;
+
 type InvSketches = (Vec<Vec<u16>>, Vec<String>);
+#[cfg(not(target_arch = "wasm32"))]
+type InvertedBuild<H> = (Vec<Vec<H>>, Vec<String>, Vec<usize>, Vec<Vec<u64>>);
 
 fn append_sample(output: &mut String, name: &str, metadata: Option<&str>) {
     output.push_str(name);
@@ -75,7 +77,7 @@ fn check_version(sketch_version: &str) -> Result<(), Error> {
 /// An inverted index and associated metadata
 #[derive(Serialize, Deserialize, Default, Clone, PartialEq)]
 pub struct Inverted {
-    index: Vec<HashMap<u16, RoaringBitmap>>,
+    index: Vec<HashMap<u32, RoaringBitmap>>,
     n_samples: usize,
     sample_names: Vec<String>,
     metadata: Option<Vec<String>>,
@@ -86,6 +88,10 @@ pub struct Inverted {
     hash_type: HashType,
     #[serde(skip)]
     query_metadata: Option<HashMap<String, String>>,
+    #[serde(default = "crate::sketch::default_bin_bits")]
+    bin_bits: usize,
+    #[serde(default)]
+    reference_sizes: Vec<u64>,
 }
 
 impl Inverted {
@@ -107,40 +113,84 @@ impl Inverted {
         quiet: bool,
         metadata: &Option<Vec<String>>,
         labels: &Option<Vec<String>>,
+        containment: bool,
     ) -> Self {
         log::info!("Creating sketches");
-        let (sketches, names) = Self::sketch_files_inverted(
-            input_files,
-            file_order,
-            k,
-            sketch_size,
-            seq_type,
-            rc,
-            min_count,
-            min_qual,
-            quiet,
-        );
-        if let Some(skq_file) = write_skq {
-            log::info!("Writing bins for use with precluster as {skq_file}");
-            let (bin_stride, kmer_stride, sample_stride) = (1, 1, sketch_size as usize);
-            let mut skq_writer =
-                SketchArrayWriter::new(&skq_file, bin_stride, kmer_stride, sample_stride);
-            for sketch in &sketches {
-                skq_writer.write_sketch(sketch);
+        let (index, names, kept) = if containment {
+            let (sketches, names, kept, occupied) = Self::sketch_files_inverted::<u32>(
+                input_files,
+                file_order,
+                k,
+                sketch_size,
+                seq_type,
+                rc,
+                min_count,
+                min_qual,
+                quiet,
+                true,
+            );
+            (
+                Self::build_inverted_index(&sketches, sketch_size, Some(&occupied)),
+                names,
+                kept,
+            )
+        } else {
+            let (sketches, names, kept, _) = Self::sketch_files_inverted::<u16>(
+                input_files,
+                file_order,
+                k,
+                sketch_size,
+                seq_type,
+                rc,
+                min_count,
+                min_qual,
+                quiet,
+                false,
+            );
+            if let Some(skq_file) = write_skq {
+                let mut writer = SketchArrayWriter::new(&skq_file, 1, 1, sketch_size as usize);
+                for sketch in &sketches {
+                    writer.write_sketch(sketch);
+                }
+            }
+            (
+                Self::build_inverted_index(&sketches, sketch_size, None),
+                names,
+                kept,
+            )
+        };
+        let mut reference_sizes = Vec::new();
+        if containment {
+            reference_sizes.resize(names.len(), 0);
+            for bin in &index {
+                for posting in bin.values() {
+                    for sample in posting {
+                        reference_sizes[sample as usize] += 1;
+                    }
+                }
             }
         }
-        log::info!("Inverting sketch order");
         Self {
-            index: Self::build_inverted_index(&sketches, sketch_size),
+            index,
             n_samples: names.len(),
             sample_names: names,
-            metadata: metadata.clone(),
-            labels: labels.clone(),
+            metadata: metadata
+                .as_ref()
+                .map(|values| kept.iter().map(|&i| values[i].clone()).collect()),
+            labels: labels
+                .as_ref()
+                .map(|values| kept.iter().map(|&i| values[i].clone()).collect()),
             kmer_size: k,
             sketch_version: env!("CARGO_PKG_VERSION").to_string(),
             rc,
             hash_type: seq_type.clone(),
             query_metadata: None,
+            bin_bits: if containment {
+                crate::sketch::CONTAINMENT_BITS
+            } else {
+                crate::sketch::BIN_BITS
+            },
+            reference_sizes,
         }
     }
 
@@ -155,7 +205,7 @@ impl Inverted {
         quiet: bool,
     ) -> InvSketches {
         let file_order: Vec<usize> = (0..input_files.len()).collect();
-        Self::sketch_files_inverted(
+        let (sketches, names, _, _) = Self::sketch_files_inverted::<u16>(
             input_files,
             &file_order,
             self.kmer_size,
@@ -165,7 +215,9 @@ impl Inverted {
             min_count,
             min_qual,
             quiet,
-        )
+            false,
+        );
+        (sketches, names)
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -195,6 +247,84 @@ impl Inverted {
             min_qual,
             quiet,
         )
+    }
+
+    /// Retained hash width; missing metadata in older files means 16 bits.
+    pub fn bin_bits(&self) -> usize {
+        if self.bin_bits == 0 {
+            crate::sketch::BIN_BITS
+        } else {
+            self.bin_bits
+        }
+    }
+
+    /// Whether the index contains non-densified 32-bit containment references.
+    pub fn is_containment(&self) -> bool {
+        self.bin_bits() == crate::sketch::CONTAINMENT_BITS
+    }
+
+    /// Reject a containment index in an ordinary comparison command.
+    pub fn reject_containment(&self) -> Result<(), Error> {
+        crate::sketch::check_containment_mode(self.is_containment(), false)
+    }
+
+    /// Require a containment reference, with denominators for each sample.
+    pub fn require_containment(&self) -> Result<(), Error> {
+        crate::sketch::check_containment_mode(self.is_containment(), true)?;
+        anyhow::ensure!(
+            self.reference_sizes.len() == self.n_samples(),
+            "Missing containment reference sizes"
+        );
+        Ok(())
+    }
+
+    /// Strand policy used to build the reference index.
+    pub fn strand_policy(&self) -> bool {
+        self.rc
+    }
+
+    /// Occupied-bin denominator for each reference sample.
+    pub fn containment_sizes(&self) -> &[u64] {
+        &self.reference_sizes
+    }
+
+    /// Stream hashes directly against postings, accumulating binary bin matches.
+    pub fn containment<I: Iterator<Item = u64>>(
+        &self,
+        hashes: I,
+        k: usize,
+    ) -> Result<Vec<u64>, Error> {
+        self.require_containment()?;
+        anyhow::ensure!(k == self.kmer_size, "K-mer size {k} not found in index");
+        if self.n_samples() == 0 || self.index.is_empty() {
+            return Ok(vec![0; self.n_samples()]);
+        }
+        let mut matched = vec![RoaringBitmap::new(); self.index.len()];
+        for hash in hashes {
+            let bin = Sketch::bin_index(hash, self.index.len() as u64);
+            if let Some(posting) = self.index[bin].get(&(hash as u32)) {
+                matched[bin] |= posting;
+            }
+        }
+        let mut counts = vec![0_u64; self.n_samples()];
+        // Partition the output, using bitmap ranges rather than testing every sample.
+        let chunk = self
+            .n_samples()
+            .div_ceil(rayon::current_num_threads())
+            .max(1);
+        counts
+            .par_chunks_mut(chunk)
+            .enumerate()
+            .for_each(|(part, output)| {
+                let start = part * chunk;
+                let end = start + output.len();
+                for bin in &matched {
+                    for sample in bin.range(start as u32..end as u32) {
+                        output[sample as usize - start] += 1;
+                    }
+                }
+            });
+        Ok(counts)
     }
 
     /// Sample names in the index
@@ -374,7 +504,7 @@ impl Inverted {
         let mut match_counts = vec![0; self.sample_names.len()];
 
         for (bin_idx, query_bin_hash) in query_sigs.iter().enumerate() {
-            if let Some(matching_samples) = self.index[bin_idx].get(query_bin_hash) {
+            if let Some(matching_samples) = self.index[bin_idx].get(&u32::from(*query_bin_hash)) {
                 for sample_idx in matching_samples {
                     match_counts[sample_idx as usize] += 1;
                 }
@@ -388,7 +518,7 @@ impl Inverted {
         let mut matching_bits = RoaringBitmap::new();
         matching_bits.insert_range(0..self.sample_names.len() as u32);
         for (bin_idx, query_bin_hash) in query_sigs.iter().enumerate() {
-            if let Some(matching_samples) = self.index[bin_idx].get(query_bin_hash) {
+            if let Some(matching_samples) = self.index[bin_idx].get(&u32::from(*query_bin_hash)) {
                 matching_bits &= matching_samples;
             } else {
                 matching_bits.clear();
@@ -403,7 +533,7 @@ impl Inverted {
     pub fn any_shared_bins(&self, query_sigs: &[u16]) -> Vec<u32> {
         let mut matching_bits = RoaringBitmap::new();
         for (bin_idx, query_bin_hash) in query_sigs.iter().enumerate() {
-            if let Some(matching_samples) = self.index[bin_idx].get(query_bin_hash) {
+            if let Some(matching_samples) = self.index[bin_idx].get(&u32::from(*query_bin_hash)) {
                 matching_bits |= matching_samples;
             }
         }
@@ -425,7 +555,7 @@ impl Inverted {
         for (bin_idx, bin) in self.index.iter().enumerate() {
             for (&hash, samples) in bin {
                 for sample_idx in samples {
-                    sample_hashes[sample_idx as usize * n_bins + bin_idx] = hash;
+                    sample_hashes[sample_idx as usize * n_bins + bin_idx] = hash as u16;
                 }
             }
         }
@@ -438,7 +568,7 @@ impl Inverted {
             .map(|(sample_idx, query)| {
                 let mut matches = RoaringBitmap::new();
                 for (bin, hash) in self.index.iter().zip(query) {
-                    if let Some(samples) = bin.get(hash) {
+                    if let Some(samples) = bin.get(&u32::from(*hash)) {
                         matches |= samples;
                     }
                 }
@@ -449,7 +579,7 @@ impl Inverted {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn sketch_files_inverted(
+    fn sketch_files_inverted<H: num_traits::PrimInt + Send>(
         input_files: &[InputFastx],
         file_order: &[usize],
         k: usize,
@@ -459,133 +589,64 @@ impl Inverted {
         min_count: u16,
         min_qual: u8,
         quiet: bool,
-    ) -> InvSketches {
-        let mut multientrysamples: HashSet<String> = HashSet::new();
-        let mut differentsamples: HashSet<String> = HashSet::new();
-
-        for i in input_files.iter() {
-            if differentsamples.contains(&i.0) {
-                multientrysamples.insert(i.0.clone());
-            } else {
-                differentsamples.insert(i.0.clone());
-            }
-        }
-        let (tx, rx) = mpsc::channel();
-
-        let percent = false;
-        let progress_bar = get_progress_bar(input_files.len(), percent, quiet);
-        rayon::scope(|s| {
-            s.spawn(move |_| {
-                input_files
-                    .par_iter()
-                    .zip(file_order)
-                    .progress_with(progress_bar)
-                    .map(|((name, fastxvec), genome_idx)| {
-                        let mut hash_its: Vec<Box<dyn RollHash>> = match seq_type {
-                            HashType::DNA => {
-                            // Check if we're working with reads, and initalise the filter if so
-                            let mut reader_peek = needletail::parse_fastx_file(fastxvec[0].clone())
-                                .unwrap_or_else(|_| panic!("Invalid path/file: {}", fastxvec[0]));
-                            let seq_peek = reader_peek
-                                .next()
-                                .expect("Invalid FASTA/Q record")
-                                .expect("Invalid FASTA/Q record");
-                            let mut reads = false;
-                            if seq_peek.format() == needletail::parser::Format::Fastq {
-                                reads = true;
-                                if fastxvec.len() > 2 {
-                                    panic!("Input files are reads, but there are more than two input files");
-                                }
-                            }
-
-                            let mut records_readers = fastxvec.iter().map(|file| {
-                                let reader = needletail::parse_fastx_file(file).unwrap_or_else(|_| panic!("Invalid path/file: {file}"));
-                                crate::io::NeedletailIterator::new(reader)
-                            }).collect::<Vec<crate::io::NeedletailIterator>>();
-
-                                NtHashIterator::new(&mut records_readers, k, rc, min_qual, reads).unwrap()
-                                .into_iter()
-                                .map(|it| Box::new(it) as Box<dyn RollHash>)
-                                .collect()
-                            },
-                            _ => unimplemented!("Inverted index only supported for DNA"),
-                        };
-
-                        if let Some(hash_it) = hash_its.first_mut() {
-                            if hash_it.seq_len() == 0 {
-                                panic!("Genome {genome_idx} has no valid sequence");
-                            }
-
-                            let mut read_filter = if hash_it.reads() {
-                                let mut filter = KmerFilter::new(min_count);
-                                filter.init();
-                                Some(filter)
-                            } else {
-                                None
-                            };
-
-                            let signs = Sketch::get_signs_no_densify(
-                                &mut **hash_it,
-                                k,
-                                &mut read_filter,
-                                sketch_size,
-                            );
-                            // if densified {
-                            //     log::trace!("{name} was densified");
-                            // }
-                            (*genome_idx, signs, name)
-                        } else {
-                            panic!("Empty hash iterator for {name}");
-                        }
-                    })
-                    .for_each_with(tx, |tx, result| {
-                        let _ = tx.send(result);
-                    });
-            });
-        });
-
-        let mut sketch_results: Vec<Vec<u16>> =
-            vec![Vec::with_capacity(sketch_size as usize); differentsamples.len()];
-        let mut indexes: HashSet<usize> = HashSet::with_capacity(multientrysamples.len());
-        while let Ok((genome_idx, mut sketch, name)) = rx.recv() {
-            if differentsamples.contains(name) {
-                // Not yet written!
-                if !multientrysamples.contains(name) {
-                    // Densifying now!
-                    Sketch::densify_bin(sketch.as_mut().unwrap());
+        containment: bool,
+    ) -> InvertedBuild<H> {
+        assert_eq!(
+            seq_type,
+            &HashType::DNA,
+            "Inverted indexes support DNA only"
+        );
+        let progress = get_progress_bar(input_files.len(), false, quiet);
+        let mut results: Vec<_> = input_files
+            .par_iter()
+            .zip(file_order)
+            .progress_with(progress)
+            .filter_map(|((name, files), &position)| {
+                let (mut records, reads) = crate::io::open_fastx_files(files)
+                    .unwrap_or_else(|err| panic!("Unable to read {name}: {err}"));
+                let mut hashes = NtHashIterator::new(&mut records, k, rc, min_qual, reads).unwrap();
+                let mut filter = if reads && min_count > 1 {
+                    Some(KmerFilter::new(min_count))
                 } else {
-                    // We'll need to densify afterwards, let's save the index
-                    indexes.insert(genome_idx);
+                    None
+                };
+                let mut signs =
+                    Sketch::get_signs_no_densify(&mut hashes[0], k, &mut filter, sketch_size)
+                        .unwrap();
+                if signs.iter().all(|&hash| hash == u64::MAX) {
+                    log::warn!("Skipping {name}: no eligible k-mers at k={k}");
+                    return None;
                 }
-                sketch_results[genome_idx] =
-                    sketch.as_ref().unwrap().iter().map(|h| *h as u16).collect();
-                differentsamples.remove(name);
-            } else {
-                // already written! We have to merge
-                for bin in 0..sketch_size {
-                    let saved_sketch = &mut sketch_results[genome_idx][bin as usize];
-                    *saved_sketch =
-                        cmp::min(*saved_sketch, sketch.as_ref().unwrap()[bin as usize] as u16);
+                let mut occupied = Vec::new();
+                if containment {
+                    occupied.extend(signs.chunks(64).map(|chunk| {
+                        chunk.iter().enumerate().fold(0, |word, (i, &hash)| {
+                            word | (u64::from(hash != u64::MAX) << i)
+                        })
+                    }));
+                } else {
+                    Sketch::densify_bin(&mut signs);
                 }
-            }
+                let mask = H::max_value().to_u64().unwrap();
+                let compact: Vec<H> = signs
+                    .into_iter()
+                    .map(|hash| num_traits::cast(hash & mask).unwrap())
+                    .collect();
+                Some((position, name.clone(), compact, occupied))
+            })
+            .collect();
+        results.sort_unstable_by_key(|result| result.0);
+        let mut sketches = Vec::with_capacity(results.len());
+        let mut names = Vec::with_capacity(results.len());
+        let mut kept = Vec::with_capacity(results.len());
+        let mut occupied = Vec::with_capacity(results.len());
+        for (position, name, sketch, bits) in results {
+            kept.push(position);
+            names.push(name);
+            sketches.push(sketch);
+            occupied.push(bits);
         }
-
-        for pos in indexes.iter() {
-            // TODO: this is clearly improvable, but I'm going to do it temporarily this way...
-            let mut tmpvec: Vec<u64> = sketch_results[*pos].iter().map(|h| *h as u64).collect();
-            Sketch::densify_bin(&mut tmpvec[..]);
-            sketch_results[*pos] = tmpvec.iter().map(|h| *h as u16).collect();
-        }
-
-        // Sample names in the correct order
-        // (clones names, but reference would be annoying here)
-        let mut sample_names: Vec<String> = vec!["".to_string(); sketch_results.len()];
-        file_order
-            .iter()
-            .zip(input_files)
-            .for_each(|(idx, (name, _))| sample_names[*idx] = name.to_string());
-
-        (sketch_results, sample_names)
+        (sketches, names, kept, occupied)
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -638,12 +699,13 @@ impl Inverted {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn build_inverted_index(
-        genome_sketches: &[Vec<u16>],
+    fn build_inverted_index<H: num_traits::ToPrimitive>(
+        genome_sketches: &[Vec<H>],
         sketch_size: u64,
-    ) -> Vec<HashMap<u16, RoaringBitmap>> {
+        occupied: Option<&[Vec<u64>]>,
+    ) -> Vec<HashMap<u32, RoaringBitmap>> {
         // initialize inverted index structure
-        let mut inverted_index: Vec<HashMap<u16, RoaringBitmap>> =
+        let mut inverted_index: Vec<HashMap<u32, RoaringBitmap>> =
             vec![HashMap::new(); sketch_size as usize];
 
         // process each sketch
@@ -652,9 +714,12 @@ impl Inverted {
         // of inverted_index needed)
         for (genome_idx, genome_signs) in genome_sketches.iter().enumerate() {
             for (i, hash) in genome_signs.iter().enumerate() {
-                // add current genome to the inverted index at the current position
+                if occupied.is_some_and(|bits| bits[genome_idx][i / 64] & (1_u64 << (i % 64)) == 0)
+                {
+                    continue;
+                }
                 inverted_index[i]
-                    .entry(*hash)
+                    .entry(hash.to_u32().unwrap())
                     .and_modify(|genome_list| {
                         genome_list.insert(genome_idx as u32);
                     })
@@ -690,13 +755,15 @@ impl fmt::Debug for Inverted {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(
             f,
-            "sketch_version={}\nsequence_type={:?}\nsketch_size={}\nn_samples={}\nkmer={}\nrc={}\ninverted=true\n",
+            "sketch_version={}\nsequence_type={:?}\nsketch_size={}\nn_samples={}\nkmer={}\nrc={}\nbin_bits={}\ncontainment={}\ninverted=true\n",
             self.sketch_version,
             self.hash_type,
             self.index.len(),
             self.sample_names.len(),
             self.kmer_size,
             self.rc,
+            self.bin_bits(),
+            self.is_containment(),
         )?;
         let mut sizes = Vec::new();
         for bin in self.index.iter() {
@@ -705,9 +772,9 @@ impl fmt::Debug for Inverted {
         write!(
             f,
             "max_hashes_per_bin={}\nmin_hashes_per_bin={}\navg_hashes_per_bin={}",
-            sizes.iter().max().unwrap(),
-            sizes.iter().min().unwrap(),
-            sizes.iter().sum::<usize>() as f64 / sizes.len() as f64
+            sizes.iter().max().unwrap_or(&0),
+            sizes.iter().min().unwrap_or(&0),
+            sizes.iter().sum::<usize>() as f64 / sizes.len().max(1) as f64
         )
     }
 }
@@ -730,13 +797,33 @@ mod tests {
 
     fn index() -> Inverted {
         Inverted {
-            index: Inverted::build_inverted_index(&[vec![1, 2], vec![1, 3]], 2),
+            index: Inverted::build_inverted_index(&[vec![1_u16, 2], vec![1, 3]], 2, None),
             n_samples: 2,
             sample_names: vec!["refA".to_owned(), "refB".to_owned()],
             metadata: Some(vec!["description A".to_owned(), "description B".to_owned()]),
             sketch_version: env!("CARGO_PKG_VERSION").to_owned(),
             ..Inverted::default()
         }
+    }
+
+    #[test]
+    fn containment_maximum_fingerprint_is_not_an_empty_bin() {
+        let index = Inverted {
+            index: Inverted::build_inverted_index(&[vec![u32::MAX; 2]], 2, Some(&[vec![1]])),
+            sample_names: vec!["max".to_owned()],
+            n_samples: 1,
+            kmer_size: 3,
+            bin_bits: 32,
+            reference_sizes: vec![1],
+            ..Inverted::default()
+        };
+        let hash = u32::MAX as u64;
+        assert_eq!(
+            index
+                .containment([hash, hash, (1_u64 << 63) | hash].into_iter(), 3)
+                .unwrap(),
+            vec![1]
+        );
     }
 
     #[test]
@@ -775,7 +862,7 @@ mod tests {
             for sketches in &cases {
                 let n_bins = sketches.first().map_or(0, Vec::len);
                 let index = Inverted {
-                    index: Inverted::build_inverted_index(sketches, n_bins as u64),
+                    index: Inverted::build_inverted_index(sketches, n_bins as u64, None),
                     sample_names: (0..sketches.len()).map(|i| format!("sample{i}")).collect(),
                     n_samples: sketches.len(),
                     ..Inverted::default()

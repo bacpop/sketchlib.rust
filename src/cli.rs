@@ -139,6 +139,10 @@ pub enum Commands {
 
     /// Create sketches from input data
     Sketch {
+        /// Retain 32-bit hashes without densification for containment estimation
+        #[arg(long)]
+        containment: bool,
+
         /// List of input FASTA files
         #[arg(group = "input")]
         seq_files: Option<Vec<String>>,
@@ -184,6 +188,51 @@ pub enum Commands {
         #[arg(long, default_value_t = DEFAULT_MINQUAL)]
         min_qual: u8,
 
+        /// Number of CPU threads
+        #[arg(long, value_parser = valid_cpus, default_value_t = 1)]
+        threads: usize,
+    },
+
+    /// Store quality-filtered, packed DNA query samples in a .skp file
+    #[command(group(ArgGroup::new("input").required(true).args(["seq_files", "file_list"])))]
+    Preprocess {
+        /// Input sequence files (each defines a sample)
+        #[arg(group = "input")]
+        seq_files: Option<Vec<String>>,
+        /// Named input samples, including paired FASTQ files
+        #[arg(short, group = "input")]
+        file_list: Option<String>,
+        /// Output prefix (.skp is appended)
+        #[arg(short)]
+        output: String,
+        /// Minimum PHRED quality (Phred+33 FASTQ)
+        #[arg(long, default_value_t = DEFAULT_MINQUAL)]
+        min_qual: u8,
+    },
+
+    /// Estimate reference containment in named query samples
+    #[command(group(ArgGroup::new("input").required(true).args(["seq_files", "file_list"])))]
+    Distance {
+        /// Containment reference (.skm/.skd pair or .ski)
+        ref_db: String,
+        /// Sequence files to pool, or one multi-sample .skp file
+        #[arg(group = "input")]
+        seq_files: Option<Vec<String>>,
+        /// Named query samples (each produces separate results)
+        #[arg(short, group = "input")]
+        file_list: Option<String>,
+        /// Output filename (stdout when omitted)
+        #[arg(short)]
+        output: Option<String>,
+        /// Subset of reference k values (comma separated; default: all)
+        #[arg(short, long, value_delimiter = ',', conflicts_with = "k_seq")]
+        k_vals: Option<Vec<usize>>,
+        /// Subset given as start,end,step
+        #[arg(long, value_delimiter = ',', conflicts_with = "k_vals")]
+        k_seq: Option<Vec<usize>>,
+        /// Minimum PHRED quality for direct sequence input only
+        #[arg(long)]
+        min_qual: Option<u8>,
         /// Number of CPU threads
         #[arg(long, value_parser = valid_cpus, default_value_t = 1)]
         threads: usize,
@@ -334,6 +383,10 @@ pub enum Commands {
 pub enum InvertedCommands {
     /// Create sketches from input data and store in an inverted index structure
     Build {
+        /// Retain 32-bit hashes without densification for containment estimation
+        #[arg(long)]
+        containment: bool,
+
         /// List of input FASTA files
         #[arg(group = "input")]
         seq_files: Option<Vec<String>>,

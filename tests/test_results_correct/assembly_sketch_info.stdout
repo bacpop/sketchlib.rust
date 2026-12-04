@@ -3,4 +3,6 @@ sequence_type=DNA
 sketch_size=1024
 n_samples=2
 kmers=[31]
+bin_bits=16
+containment=false
 inverted=false

@@ -140,6 +140,44 @@
 //! sketchlib inverted precluster -v --knn 10 inverted.ski --skd standard --ani
 //! ```
 //!
+//! ### Containment
+//!
+//! Build DNA references with `sketch --containment` or `inverted build --containment`.
+//! These retain 32-bit fingerprints and occupied bins without densification; `info`
+//! reports `bin_bits` and `containment`. Ordinary and legacy files retain their
+//! existing interpretation, but cannot be used by containment `distance`.
+//!
+//! ```bash
+//! sketchlib sketch --containment -f references.tsv -k 15,21,31 -o references
+//! sketchlib preprocess -f queries.tsv --min-qual 20 -o queries
+//! sketchlib distance references.skm queries.skp --threads 4 -o containment.tsv
+//! sketchlib distance references.skd -f queries.tsv --k-vals 15,21
+//! ```
+//!
+//! Rfile samples (including paired FASTQ files) and samples in a `.skp` remain
+//! separate; repeated names combine their files. Only positional sequence files
+//! supplied to `distance` are pooled. Positional files supplied to `preprocess`
+//! remain separate samples. Packed samples are read sequentially, holding one
+//! sample's packed bases/offsets in memory and consuming hashes as generated.
+//!
+//! Output is a headered TSV with a row for each query/reference pair and three
+//! columns per k: intersection, occupied-reference-bin size, and their ratio.
+//! Default k values come from the reference; `--k-vals`/`--k-seq` select a subset.
+//! Hashing inherits the reference strand policy. Each bin matches at most once;
+//! query multiplicity does not change the result. The ratio is the raw containment
+//! index, without a sequence-identity transform or fingerprint-collision correction.
+//!
+//! FASTQ quality filtering uses Phred+33 and occurs before `.skp` is written;
+//! querying `.skp` cannot override `--min-qual`. Query minimum-count filtering is
+//! deferred, while reference sketching retains `--min-count`. Reference samples
+//! lacking eligible k-mers at any requested k are warned and skipped; empty queries
+//! retain zero-match rows. A zero reference denominator reports containment zero.
+//!
+//! `dist`, `inverted query`, and `inverted precluster` reject containment references.
+//! No containment mode supports legacy bin bits. Standard database maintenance
+//! preserves mode and occupancy; incompatible merges fail. Containment inverted
+//! builds omit the unused `.skq` companion. See the README for complete examples.
+//!
 //! ### Other operations
 //!
 //! - `merge` joins two existing sketch databases.
@@ -171,6 +209,10 @@ use crate::hashing::HashType;
 
 #[cfg(not(target_arch = "wasm32"))]
 use hashbrown::{HashMap, HashSet};
+
+#[cfg(not(target_arch = "wasm32"))]
+pub mod containment;
+pub mod preprocessed;
 
 pub mod sketch;
 #[cfg(not(target_arch = "wasm32"))]
@@ -241,6 +283,7 @@ pub fn main() -> Result<(), Error> {
     let start = Instant::now();
     let result = match &args.command {
         Commands::Sketch {
+            containment,
             seq_files,
             file_list,
             concat_fasta,
@@ -254,6 +297,11 @@ pub fn main() -> Result<(), Error> {
             min_qual,
             threads,
         } => {
+            if *containment && *seq_type != HashType::DNA {
+                log::error!("Containment supports DNA references only");
+                bail!("Unsupported containment sequence type");
+            }
+            anyhow::ensure!(*sketch_size > 0, "Sketch size must be positive");
             if *concat_fasta && matches!(*seq_type, HashType::DNA) {
                 panic!("--concat-fasta currently only supported with --seq-type aa");
             }
@@ -262,7 +310,7 @@ pub fn main() -> Result<(), Error> {
 
             // Read input
             log::info!("Getting input files");
-            let input_files = get_input_list(file_list, seq_files);
+            let input_files = io::group_input_samples(get_input_list(file_list, seq_files));
             log::info!("Parsed {} samples in input list", input_files.len());
             let kmers = parse_kmers(kmers);
             // Build, merge
@@ -289,12 +337,44 @@ pub fn main() -> Result<(), Error> {
                 *min_count,
                 *min_qual,
                 args.quiet,
+                *containment,
             );
-            let sketch_vec = MultiSketch::new(&mut sketches, sketch_bins, &kmers, seq_type);
+            let sketch_vec =
+                MultiSketch::new(&mut sketches, sketch_bins, &kmers, seq_type, *containment);
             sketch_vec
                 .save_metadata(output)
                 .expect("Error saving metadata");
             Ok(())
+        }
+        Commands::Preprocess {
+            seq_files,
+            file_list,
+            output,
+            min_qual,
+        } => {
+            let samples = io::group_input_samples(get_input_list(file_list, seq_files));
+            preprocessed::Preprocessed::save_samples(output, &samples, *min_qual)
+        }
+        Commands::Distance {
+            ref_db,
+            seq_files,
+            file_list,
+            output,
+            k_vals,
+            k_seq,
+            min_qual,
+            threads,
+        } => {
+            check_and_set_threads(*threads);
+            let requested = if k_vals.is_some() || k_seq.is_some() {
+                Some(parse_kmers(&Kmers {
+                    k_vals: k_vals.clone(),
+                    k_seq: k_seq.clone(),
+                }))
+            } else {
+                None
+            };
+            containment::distance(ref_db, seq_files, file_list, requested, *min_qual, output)
         }
         Commands::Dist {
             ref_db,
@@ -325,6 +405,7 @@ pub fn main() -> Result<(), Error> {
             let mut references = MultiSketch::load_metadata(ref_db_name)
                 .unwrap_or_else(|_| panic!("Could not read sketch metadata from {ref_db}.skm"));
 
+            references.reject_containment()?;
             log::info!("Loading sketch data from {ref_db_name}.skd");
             if let Some(subset_file) = subset {
                 let subset_names = read_subset_names(subset_file);
@@ -350,6 +431,7 @@ pub fn main() -> Result<(), Error> {
                 log::info!("Loading query sketches from {query_db_name}.skm/.skd");
                 let queries = MultiSketch::load(query_db_name)
                     .unwrap_or_else(|_| panic!("Could not read sketch data from {query_db_name}"));
+                queries.reject_containment()?;
                 log::info!("Read query sketches:\n{queries:?}");
                 if references.is_legacy_format() != queries.is_legacy_format() {
                     bail!(
@@ -479,7 +561,8 @@ pub fn main() -> Result<(), Error> {
                 });
             // check compatibility
             if !sketches1.is_compatible_with(&sketches2) {
-                panic!("Databases are not compatible for merging.")
+                log::error!("Databases have incompatible modes, widths, k values, or sketch sizes");
+                bail!("Databases are not compatible for merging");
             }
             if sketches1.is_legacy_format() {
                 log::warn!("Merging legacy-format (pre-v0.4) sketch databases; distances calculated against the result will use legacy mode. Resketching advised.");
@@ -498,6 +581,7 @@ pub fn main() -> Result<(), Error> {
         }
         Commands::Inverted { command } => match command {
             InvertedCommands::Build {
+                containment,
                 seq_files,
                 file_list,
                 output,
@@ -511,11 +595,14 @@ pub fn main() -> Result<(), Error> {
                 sketch_size,
                 kmer_length,
             } => {
+                anyhow::ensure!(*sketch_size > 0, "Sketch size must be positive");
+                anyhow::ensure!(*kmer_length >= 3, "K-mers must be >=3");
                 set_threads_with_writer(*threads);
 
                 // Get input files
                 log::info!("Getting input files");
-                let input_files: Vec<(String, Vec<String>)> = get_input_list(file_list, seq_files);
+                let input_files: Vec<(String, Vec<String>)> =
+                    io::group_input_samples(get_input_list(file_list, seq_files));
                 log::info!("Parsed {} samples in input list", input_files.len());
 
                 let mut differentsamples: HashSet<String> = HashSet::new();
@@ -604,6 +691,7 @@ pub fn main() -> Result<(), Error> {
                     args.quiet,
                     &metadata_vec,
                     &phylo_cluster_labels,
+                    *containment,
                 );
                 inverted.save(output)?;
                 log::info!("Index info:\n{inverted:?}");
@@ -638,6 +726,8 @@ pub fn main() -> Result<(), Error> {
                 )?;
                 log::info!("Read inverted index:\n{inverted_index:?}");
 
+                inverted_index.reject_containment()?;
+
                 log::info!("Sketching input queries");
                 set_threads_with_writer(*threads); // Writer thread
                 let (queries, query_names) =
@@ -670,6 +760,7 @@ pub fn main() -> Result<(), Error> {
                 // Load the inverted index
                 let input_prefix = strip_sketch_extension(ski);
                 let inverted_index = Inverted::load(input_prefix, None, false)?;
+                inverted_index.reject_containment()?;
 
                 // Two mutually exclusive modes
                 if *count {
@@ -706,6 +797,7 @@ pub fn main() -> Result<(), Error> {
                     let references = MultiSketch::load(ref_db_name).unwrap_or_else(|_| {
                         panic!("Could not read sketch data from {ref_db_name}")
                     });
+                    references.reject_containment()?;
                     log::info!("Read reference sketches:\n{references:?}");
                     let n = references.number_samples_loaded();
                     if knn >= n {
@@ -776,11 +868,13 @@ pub fn main() -> Result<(), Error> {
             set_threads_with_writer(*threads);
             //get input files
             log::info!("Getting input files");
-            let input_files: Vec<(String, Vec<String>)> = get_input_list(file_list, seq_files);
+            let input_files = io::group_input_samples(get_input_list(file_list, seq_files));
             log::info!("Parsed {} samples in input list", input_files.len());
 
             //check if any of the new files are already existant in the db
-            let db_metadata: MultiSketch = MultiSketch::load_metadata(db)?;
+            let db = utils::strip_sketch_extension(db);
+            let db_metadata = MultiSketch::load_metadata(db)?;
+            let containment = db_metadata.is_containment();
 
             if !db_metadata.append_compatibility(&input_files) {
                 panic!("Databases are not compatible for merging.")
@@ -789,7 +883,11 @@ pub fn main() -> Result<(), Error> {
 
             // read out sketching information needed to sketch the new files
             let kmers = db_metadata.kmer_lengths();
-            let rc = !*single_strand;
+            let rc = if containment {
+                db_metadata.strand_policy()?
+            } else {
+                !*single_strand
+            };
             let sketch_size = db_metadata.sketch_size;
             let seq_type = db_metadata.get_hash_type();
             if *concat_fasta && matches!(*seq_type, HashType::DNA) {
@@ -821,9 +919,10 @@ pub fn main() -> Result<(), Error> {
                 *min_count,
                 *min_qual,
                 args.quiet,
+                containment,
             );
             let mut db2_metadata =
-                MultiSketch::new(&mut db2_sketches, sketch_size, kmers, seq_type);
+                MultiSketch::new(&mut db2_sketches, sketch_size, kmers, seq_type, containment);
 
             // save skd data from db1 and from freshly sketched input files
             log::info!("Merging and saving sketch data to {output}.skd");

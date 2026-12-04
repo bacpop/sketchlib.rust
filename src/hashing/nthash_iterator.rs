@@ -23,22 +23,30 @@ fn unpack_byte(mut byte_packed: u8) -> [u8; 4] {
 }
 
 /// Stores forward and (optionally) reverse complement hashes of k-mers in a nucleotide sequence
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct NtHashIterator {
+    #[serde(skip)]
     k: usize,
+    #[serde(skip)]
     rc: bool,
+    #[serde(skip)]
     fh: u64,
+    #[serde(skip)]
     rh: Option<u64>,
+    #[serde(skip)]
     index: usize,
     // Bases at the front of the k-mer
+    #[serde(skip)]
     front_unpacked: [u8; 4],
     // Bases at the end of the k-mer
+    #[serde(skip)]
     back_unpacked: [u8; 4],
     // Bitpacked seq
     seq: Vec<u8>,
     // Nucleotide positions of N's and record boundaries (monotonically increasing).
     offsets: Vec<usize>,
     // Index into `offsets` for the current k-value pass; reset by set_k().
+    #[serde(skip)]
     offset_idx: usize,
     acgt: [usize; 4],
     non_acgt: usize,
@@ -47,18 +55,11 @@ pub struct NtHashIterator {
 
 impl RollHash for NtHashIterator {
     fn set_k(&mut self, k: usize) -> anyhow::Result<()> {
-        if k != self.k {
-            self.k = k;
-            self.offset_idx = 0; // rewind: offsets must be re-traversed for each k
-            if self.next_iterator(0).is_none() {
-                let seq_str =
-                    std::str::from_utf8(&self.seq).unwrap_or("<not a valid UTF-8 string>");
-                return Err(anyhow::anyhow!(
-                    "K-mer size {} larger than smallest valid sequence {}",
-                    k,
-                    seq_str
-                ));
-            }
+        anyhow::ensure!(k > 0, "K-mer size must be positive");
+        self.k = k;
+        self.offset_idx = 0;
+        if self.next_iterator(0).is_none() {
+            self.index = self.seq_len() + 1;
         }
         Ok(())
     }
@@ -103,30 +104,38 @@ impl NtHashIterator {
         min_qual: u8,
         reads: bool,
     ) -> anyhow::Result<Vec<Self>> {
+        let mut hash_it = Self::from_records(files, min_qual, reads);
+        hash_it.rc = rc;
+        hash_it.set_k(k)?;
+        Ok(vec![hash_it])
+    }
+
+    /// Pack records without choosing a k-mer length or strand policy.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn from_records<I: Iterator<Item = (Vec<u8>, Option<Vec<u8>>)>>(
+        files: &mut [I],
+        min_qual: u8,
+        reads: bool,
+    ) -> Self {
         let mut seq = Vec::new();
         let mut offsets = Vec::new();
-        let mut acgt = [0, 0, 0, 0];
+        let mut acgt = [0; 4];
         let mut non_acgt = 0;
-
-        // Read sequence into memory (as we go through multiple times)
-        log::debug!("Preprocessing sequence");
-        for file in files.iter_mut() {
-            Self::add_dna_seq(
-                file,
-                min_qual,
-                &mut seq,
-                &mut offsets,
-                &mut acgt,
-                &mut non_acgt,
-            );
-        }
-
-        let mut hash_it = Self {
-            k: 0, // TODO neater if an Option<usize> rather than using 0 as a guard
-            rc,
+        // Keep partial bytes continuous across files, preserving record offsets.
+        Self::add_dna_seq(
+            &mut files.iter_mut().flatten(),
+            min_qual,
+            &mut seq,
+            &mut offsets,
+            &mut acgt,
+            &mut non_acgt,
+        );
+        Self {
+            k: 0,
+            rc: false,
             fh: 0,
             rh: None,
-            index: 0,
+            index: acgt.iter().sum::<usize>() + 1,
             front_unpacked: [0; 4],
             back_unpacked: [0; 4],
             seq,
@@ -135,9 +144,17 @@ impl NtHashIterator {
             acgt,
             non_acgt,
             reads,
-        };
-        hash_it.set_k(k)?;
-        Ok(vec![hash_it])
+        }
+    }
+
+    /// Whether the initialized pass contains at least one valid k-mer.
+    pub fn has_kmers(&self) -> bool {
+        self.k > 0 && self.index <= self.seq_len()
+    }
+
+    /// Select the reference's strand policy before starting a k-mer pass.
+    pub(crate) fn set_rc(&mut self, rc: bool) {
+        self.rc = rc;
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -193,7 +210,7 @@ impl NtHashIterator {
         if let Some(fileobj) = files.1 {
             hash_it.add_dna_seq(fileobj, min_qual);
         }
-        hash_it.set_k(k);
+        hash_it.set_k(k).expect("K-mer size must be positive");
         vec![hash_it]
     }
 
@@ -215,7 +232,11 @@ impl NtHashIterator {
             let bases_iter = record.0.into_iter();
             let qual = record.1;
             for (base_idx, base) in bases_iter.enumerate() {
-                if valid_base(base) && qual.as_ref().is_none_or(|q| q[base_idx] >= min_qual) {
+                if valid_base(base)
+                    && qual
+                        .as_ref()
+                        .is_none_or(|q| q[base_idx].saturating_sub(b'!') >= min_qual)
+                {
                     let encoded_base = encode_base(base);
                     acgt[encoded_base as usize] += 1;
                     b |= encoded_base;
@@ -267,8 +288,12 @@ impl NtHashIterator {
         }
 
         let mut filetoparse = WebSysFile::new(file.clone());
-        let mut b = 0;
-        let mut i = 0;
+        let mut i = self.seq_len() % 4;
+        let mut b = if i == 0 {
+            0
+        } else {
+            self.seq.pop().unwrap() >> ((3 - i) * 2)
+        };
         if !is_reads {
             let mut reader = open_fasta(&mut filetoparse);
             while let Some(seqrec) = reader.next() {
@@ -282,7 +307,12 @@ impl NtHashIterator {
             while let Some(seqrec) = reader.next() {
                 let rec = seqrec.expect("Invalid FASTQ record");
                 for (base, qual) in rec.seq().iter().zip(rec.qual()) {
-                    self.pack_dna_base(*base, *qual >= min_qual, &mut b, &mut i);
+                    self.pack_dna_base(
+                        *base,
+                        qual.saturating_sub(b'!') >= min_qual,
+                        &mut b,
+                        &mut i,
+                    );
                 }
                 self.offsets.push(self.seq.len() * 4 + i);
             }
@@ -349,7 +379,7 @@ impl NtHashIterator {
         // Pre-shift first byte so the target start position is at the MSB
         let mut curr_byte = self.seq[byterange_start] << (base_start * 2);
         let mut byte_idx = byterange_start;
-        let mut rev_bases = Vec::with_capacity(self.k);
+        let mut reverse_hash = 0_u64;
 
         for hash_idx in 0..self.k {
             let byte_pos = (start + hash_idx) / 4;
@@ -359,7 +389,10 @@ impl NtHashIterator {
             }
             let base = (curr_byte & 0b11_00_00_00) >> 6;
             if self.rc {
-                rev_bases.push(base);
+                let pos = end - 1 - hash_idx;
+                let reverse_base = (self.seq[pos / 4] >> ((3 - pos % 4) * 2)) & 3;
+                reverse_hash = swapbits033(reverse_hash.rotate_left(1));
+                reverse_hash ^= nthash_tables::RC_HASH_LOOKUP[reverse_base as usize];
             }
             curr_byte <<= 2;
             self.fh = self.fh.rotate_left(1_u32);
@@ -367,20 +400,10 @@ impl NtHashIterator {
             self.fh ^= nthash_tables::HASH_LOOKUP[base as usize];
         }
 
-        self.rh = if self.rc {
-            let mut h = 0_u64;
-            for b in rev_bases.iter().rev() {
-                h = h.rotate_left(1_u32);
-                h = swapbits033(h);
-                h ^= nthash_tables::RC_HASH_LOOKUP[*b as usize];
-            }
-            Some(h)
-        } else {
-            None
-        };
+        self.rh = self.rc.then_some(reverse_hash);
 
         // Set the bytes at start and end of roll for use in roll_fwd
-        self.front_unpacked = unpack_byte(self.seq[byterange_end]);
+        self.front_unpacked = unpack_byte(self.seq.get(byterange_end).copied().unwrap_or(0));
         self.back_unpacked = unpack_byte(self.seq[byterange_start]);
 
         self.index = end;
