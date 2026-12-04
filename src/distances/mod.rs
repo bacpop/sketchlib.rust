@@ -37,8 +37,6 @@ mod jaccard;
 use self::jaccard::*;
 #[cfg(feature = "wgpu")]
 use crate::gpu::dists_wgpu::get_distances_wgpu;
-/// FOr devs
-use std::process::exit;
 
 /// Chunk size in parallel distance calculations
 const CHUNK_SIZE: usize = 1000;
@@ -383,7 +381,8 @@ pub fn dists_all_stream_gpu<W: IoWrite + Send>(
         log::info!("Calculating sparse {mode} distances with {knn} nearest neighbours (GPU)");
         // One per (query) sample
         let n_rows = query_sketches.map_or(n_ref, MultiSketch::number_samples_loaded);
-        vec![BinaryHeap::with_capacity(knn + 1); n_rows]
+        // Not vec![..; n]: its clones don't keep the capacity
+        (0..n_rows).map(|_| BinaryHeap::with_capacity(knn + 1)).collect()
     } else {
         log::info!("Calculating all {mode} distances (GPU)");
         Vec::new()
