@@ -48,6 +48,8 @@ override SHARED_WORDS: u32 = 1u;
 override QUERY_LOADERS: u32 = 32u;
 // Not in CUDA: CPU-only features
 override ANI: bool = false;
+// kNN ranks ANI by 1 - ANI, as the CPU code (the CUDA code's inverse_ani)
+override INVERSE_ANI: bool = false;
 override USE_COMPLETENESS: bool = false;
 override COMPLETENESS_CUTOFF: f32 = 0.64;
 
@@ -210,10 +212,14 @@ fn jaccard_output(samebits: u32, query_idx: u32, ref_idx: u32, kmer: u32) -> f32
 
     if (ANI) {
         // log(0) is undefined in WGSL; on the CPU ln(0) = -inf ends as max(0, -inf) = 0
-        if (jaccard == 0.0) {
-            return 0.0;
+        var similarity = 0.0;
+        if (jaccard != 0.0) {
+            similarity = max(0.0, 1.0 + 1.0 / f32(kmer) * log(2.0 * jaccard / (1.0 + jaccard)));
         }
-        return max(0.0, 1.0 + 1.0 / f32(kmer) * log(2.0 * jaccard / (1.0 + jaccard)));
+        if (INVERSE_ANI) {
+            return 1.0 - similarity;
+        }
+        return similarity;
     }
     if (corrected) {
         return 1.0 - jaccard;

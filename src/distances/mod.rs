@@ -2,8 +2,14 @@
 use std::collections::BinaryHeap;
 use std::fmt::Write as FmtWrite;
 use std::io::Write as IoWrite;
+#[cfg(feature = "wgpu")]
+use std::panic::{catch_unwind, AssertUnwindSafe};
+#[cfg(feature = "wgpu")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
+#[cfg(feature = "wgpu")]
+use anyhow::anyhow;
 use anyhow::{bail, Context, Error};
 use hashbrown::HashMap;
 use indicatif::ParallelProgressIterator;
@@ -56,12 +62,28 @@ pub fn set_k(sketches: &MultiSketch, kmer: Option<usize>, ani: bool) -> Result<D
 
 // Add to distances, only keep the best knn or fewer
 #[inline(always)]
-fn push_heap<T: PartialOrd + Ord>(heap: &mut BinaryHeap<T>, dist_item: T, knn: usize) {
+pub(crate) fn push_heap<T: PartialOrd + Ord>(heap: &mut BinaryHeap<T>, dist_item: T, knn: usize) {
     if heap.len() < knn || dist_item < *heap.peek().unwrap() {
         heap.push(dist_item);
         if heap.len() > knn {
             heap.pop();
         }
+    }
+}
+
+/// Finish a Jaccard/ANI kNN row using the same ordering for CPU and GPU results.
+pub(crate) fn write_jaccard_heap(
+    heap: BinaryHeap<SparseJaccard>,
+    row_dist_slice: &mut [SparseJaccard],
+    ani: bool,
+) {
+    debug_assert_eq!(row_dist_slice.len(), heap.len());
+    if ani {
+        for (inverse_ani, output_ani) in heap.into_sorted_vec().iter().zip(row_dist_slice) {
+            *output_ani = SparseJaccard(inverse_ani.0, 1.0_f32 - inverse_ani.1);
+        }
+    } else {
+        row_dist_slice.clone_from_slice(&heap.into_sorted_vec());
     }
 }
 
@@ -316,67 +338,183 @@ fn self_dists_all_stream_generic<const BB: usize, W: IoWrite + Send>(
 }
 
 
-/// GPU (wgpu) variant of [`self_dists_all_stream`] (`query_sketches` = None) and
-/// [`cross_dists_all_stream`], for Jaccard distances and ANI, on GPU `gpu_device` of
-/// [`available_gpus`] (None: wgpu's choice). Same line format; pairs come out tile by tile
-/// and chunk by chunk, in no global order, as in the CUDA code.
+/// GPU (wgpu) variant of [`self_dists_all_stream`] and [`self_dists_knn`] (`query_sketches`
+/// = None), and of [`cross_dists_all_stream`] and [`cross_dists_knn`], for Jaccard distances
+/// and ANI, on GPU `gpu_device` of [`available_gpus`] (None: wgpu's choice); the CUDA code's
+/// self_dists_stream(). `None` streams every pair in the CPU's line format, tile by tile and
+/// chunk by chunk, in no global order; `Some(k)` selects kNN, written as the CPU's sparse
+/// matrix, where neighbours tied at the k-th distance may differ from the CPU's (they're
+/// visited in another order). Dense mode needs at least two Rayon workers, with one
+/// reserved for the writer (set_threads_with_writer()); kNN needs no reservation.
 #[cfg(feature = "wgpu")]
 pub fn dists_all_stream_gpu<W: IoWrite + Send>(
     writer: &mut W,
     ref_sketches: &MultiSketch,
     query_sketches: Option<&MultiSketch>,
+    knn: Option<usize>,
     dist_type: DistType,
+    quiet: bool,
     ref_completeness_vec: Option<&Vec<f64>>,
     query_completeness_vec: Option<&Vec<f64>>,
     completeness_cutoff: f64,
     gpu_device: Option<usize>,
 ) -> Result<(), Error> {
+    let self_mode = query_sketches.is_none();
+    let n_ref = ref_sketches.number_samples_loaded();
+    if let Some(knn) = knn {
+        // As the CUDA code's check; the CLI clamps knn first. A genome cannot be its own
+        // neighbour in self mode
+        let max_knn = if self_mode { n_ref.saturating_sub(1) } else { n_ref };
+        if knn == 0 || knn > max_knn {
+            bail!("GPU kNN requires knn between 1 and {max_knn}");
+        }
+    }
+    let ani = matches!(dist_type, DistType::Jaccard(_, _, true));
     let pool_size = rayon::current_num_threads();
-    if pool_size < 2 {
+    let dense = knn.is_none();
+    if dense && pool_size < 2 {
         bail!("GPU dense streaming requires a Rayon producer and writer; configure the pool with set_threads_with_writer()");
     }
     let bin_bits = if ref_sketches.is_legacy_format() { LEGACY_BIN_BITS } else { BIN_BITS };
     let ref_names = <DistanceMatrix as Distances>::sketch_names(ref_sketches);
     let query_names = query_sketches.map(<DistanceMatrix as Distances>::sketch_names);
 
-    rayon::in_place_scope(|scope| {
-        let (text_tx, text_rx) = mpsc::sync_channel::<String>(2 * (pool_size - 1));
+    let mode = if self_mode { "ref vs ref" } else { "ref vs query" };
+    let mut heaps = if let Some(knn) = knn {
+        log::info!("Calculating sparse {mode} distances with {knn} nearest neighbours (GPU)");
+        // One per (query) sample
+        let n_rows = query_sketches.map_or(n_ref, MultiSketch::number_samples_loaded);
+        vec![BinaryHeap::with_capacity(knn + 1); n_rows]
+    } else {
+        log::info!("Calculating all {mode} distances (GPU)");
+        Vec::new()
+    };
+    let n_distances = match query_sketches {
+        None => n_ref * n_ref.saturating_sub(1) / 2,
+        Some(query_sketches) => n_ref * query_sketches.number_samples_loaded(),
+    };
+    let progress = get_progress_bar(n_distances, BAR_PERCENT, quiet);
+    let cancelled = AtomicBool::new(false);
+    let consumer_threads = if dense { pool_size - 1 } else { pool_size };
+
+    let result = rayon::in_place_scope(|scope| {
+        let (text_tx, text_rx) = mpsc::sync_channel::<(String, usize)>(2 * consumer_threads);
         let (writer_started_tx, writer_started_rx) = mpsc::channel::<()>();
         let (writer_done_tx, writer_done_rx) = mpsc::channel::<Result<(), Error>>();
-        scope.spawn(move |_| {
-            let _ = writer_started_tx.send(());
-            let result = text_rx.iter().try_for_each(|text| {
-                writer
-                    .write_all(text.as_bytes())
-                    .context("Error writing streamed distance output")
+        if dense {
+            let writer = &mut *writer;
+            let progress = &progress;
+            let cancelled = &cancelled;
+            scope.spawn(move |_| {
+                let _ = writer_started_tx.send(());
+                let result = catch_unwind(AssertUnwindSafe(|| -> Result<(), Error> {
+                    for (text, records) in text_rx.iter() {
+                        if cancelled.load(Ordering::Relaxed) {
+                            return Err(anyhow!("GPU distance calculation cancelled"));
+                        }
+                        writer
+                            .write_all(text.as_bytes())
+                            .context("Error writing streamed distance output")?;
+                        progress.inc(records as u64);
+                    }
+                    Ok(())
+                }))
+                .unwrap_or_else(|_| Err(anyhow!("GPU distance writer panicked")));
+                // Publish the actual I/O error before dropping text_rx wakes the producers
+                let failed = result.is_err();
+                let _ = writer_done_tx.send(result);
+                if failed {
+                    cancelled.store(true, Ordering::Relaxed);
+                }
             });
-            // Returning drops text_rx, which stops the producers after an error
-            let _ = writer_done_tx.send(result);
-        });
-        // Reserve the writer worker before the producers can block on the bounded channel
-        writer_started_rx.recv().context("Distance writer failed to start")?;
+            // Reserve the writer worker before the producers can block on the bounded channel
+            writer_started_rx.recv().context("Distance writer failed to start")?;
+        } else {
+            drop(text_rx);
+            drop(writer_done_tx);
+            drop(writer_started_tx);
+        }
 
         let gpu_result = pollster::block_on(get_distances_wgpu(
             ref_sketches,
             query_sketches,
             &dist_type,
+            knn.is_some(), // inverse_ani, as the CUDA code
             ref_completeness_vec,
             query_completeness_vec,
             completeness_cutoff,
             bin_bits,
             gpu_device,
-            |tile, dists| match &query_names {
-                // Self mode: both sides from the reference set, the lower index first
-                None => tile.consume(dists, &ref_names, &ref_names, false, &text_tx),
-                // Query vs ref: the ref sample first, as the CPU code
-                Some(query_names) => tile.consume(dists, query_names, &ref_names, true, &text_tx),
+            |tile, dists| {
+                let local_heaps = match &query_names {
+                    // Self mode: both sides from the reference set
+                    None => tile.consume(dists, knn, &ref_names, &ref_names, true, &text_tx, &cancelled)?,
+                    Some(query_names) => {
+                        tile.consume(dists, knn, query_names, &ref_names, false, &text_tx, &cancelled)?
+                    }
+                };
+                // Serial merge into the global heaps, as the CUDA code's dispatcher
+                if let Some(knn) = knn {
+                    let n_query = tile.tilerange_query.len();
+                    for (row, local_heap) in local_heaps.into_iter().enumerate() {
+                        let global_row = if row < n_query {
+                            tile.tilerange_query.start + row
+                        } else {
+                            tile.tilerange_ref.start + row - n_query
+                        };
+                        for candidate in local_heap {
+                            push_heap(&mut heaps[global_row], candidate, knn);
+                        }
+                    }
+                    progress.inc(tile.n_distances() as u64);
+                }
+                Ok(())
             },
         ));
+        // Only a failing writer has set it so far
+        let writer_failed = cancelled.load(Ordering::Relaxed);
+        if gpu_result.is_err() {
+            // Stops the writer before the chunks still queued, as the CUDA code
+            cancelled.store(true, Ordering::Relaxed);
+        }
         drop(text_tx);
-        // A write error explains a "writer stopped" error from the producers, so it goes first
-        writer_done_rx.recv().context("Distance writer stopped")??;
+        let writer_result = if dense {
+            writer_done_rx.recv().context("Distance writer stopped")?
+        } else {
+            Ok(())
+        };
+        // The error that started it goes first: a write error explains a "Distance writer
+        // stopped" from the producers; a GPU-side error explains a cancelled writer
+        if writer_failed || gpu_result.is_ok() {
+            writer_result?;
+        }
         gpu_result
     })
+    .inspect(|_| {
+        // Close the distance bar before sparse output moves stderr's cursor
+        progress.finish_and_clear();
+    })
+    .inspect_err(|_| {
+        progress.abandon();
+    });
+    result?;
+
+    if let Some(knn) = knn {
+        let mut distances = match query_sketches {
+            None => SparseDistanceMatrix::new(ref_sketches, knn, dist_type),
+            Some(query_sketches) => {
+                SparseDistanceMatrix::new_cross_query(ref_sketches, query_sketches, knn, dist_type)
+            }
+        };
+        if let DistVec::Jaccard(rows) = distances.dists_mut() {
+            for (heap, row) in heaps.into_iter().zip(rows.chunks_mut(knn)) {
+                write_jaccard_heap(heap, row, ani);
+            }
+        }
+        log::info!("Writing out in sparse matrix form");
+        write!(writer, "{distances}")?;
+    }
+    Ok(())
 }
 
 /// Stand-in for builds without the `wgpu` feature, so callers need no cfg of their own
@@ -385,7 +523,9 @@ pub fn dists_all_stream_gpu<W: IoWrite + Send>(
     _writer: &mut W,
     _ref_sketches: &MultiSketch,
     _query_sketches: Option<&MultiSketch>,
+    _knn: Option<usize>,
     _dist_type: DistType,
+    _quiet: bool,
     _ref_completeness_vec: Option<&Vec<f64>>,
     _query_completeness_vec: Option<&Vec<f64>>,
     _completeness_cutoff: f64,
@@ -488,17 +628,7 @@ fn self_dists_knn_generic<'a, const BB: usize>(
                         let dist_item = SparseJaccard(j, dist_f32);
                         push_heap(&mut heap, dist_item, knn);
                     }
-                    debug_assert_eq!(row_dist_slice.len(), heap.len());
-                    if ani {
-                        // Undo the above transform
-                        heap.into_sorted_vec().iter().zip(row_dist_slice).for_each(
-                            |(inverse_ani, output_ani)| {
-                                *output_ani = SparseJaccard(inverse_ani.0, 1.0_f32 - inverse_ani.1);
-                            },
-                        );
-                    } else {
-                        row_dist_slice.clone_from_slice(&heap.into_sorted_vec());
-                    }
+                    write_jaccard_heap(heap, row_dist_slice, ani);
                 });
         }
         DistVec::CoreAcc(distances) => {
@@ -916,15 +1046,7 @@ fn cross_dists_knn_generic<'a, const BB: usize>(
                         };
                         push_heap(&mut heap, SparseJaccard(ri, dist_f32), knn);
                     }
-                    if ani {
-                        heap.into_sorted_vec().iter().zip(row_dist_slice).for_each(
-                            |(inverse_ani, output_ani)| {
-                                *output_ani = SparseJaccard(inverse_ani.0, 1.0_f32 - inverse_ani.1);
-                            },
-                        );
-                    } else {
-                        row_dist_slice.clone_from_slice(&heap.into_sorted_vec());
-                    }
+                    write_jaccard_heap(heap, row_dist_slice, ani);
                 });
         }
         DistVec::CoreAcc(distances) => {

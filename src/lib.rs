@@ -366,15 +366,15 @@ pub fn main() -> Result<(), Error> {
                 panic!("Error setting k size: {e}");
             });
 
-            // The GPU covers dense Jaccard and ANI distances; anything else stays on the CPU.
-            // --gpu alone leaves the device to wgpu (gpu_device = None)
+            // The GPU covers Jaccard and ANI distances, dense and kNN; anything else stays on
+            // the CPU. --gpu alone leaves the device to wgpu (gpu_device = None)
             if gpu.is_some() && !cfg!(feature = "wgpu") {
                 bail!("This sketchlib was built without GPU support: rebuild it with --features wgpu");
             }
             let gpu_device = gpu.flatten();
-            let use_gpu = gpu.is_some() && knn.is_none() && matches!(dist_type, DistType::Jaccard(..));
+            let use_gpu = gpu.is_some() && matches!(dist_type, DistType::Jaccard(..));
             if gpu.is_some() && !use_gpu {
-                log::warn!("--gpu only covers dense Jaccard and ANI distances (-k without --knn) for now; using the CPU");
+                log::warn!("--gpu only covers Jaccard and ANI distances (-k) for now; using the CPU");
             }
 
             // Read queries if supplied. Note no subsetting here
@@ -398,23 +398,34 @@ pub fn main() -> Result<(), Error> {
             match queries {
                 None => {
                     // Ref v ref functions
-                    match knn {
-                        None => {
-                            // Self mode (dense)
-                            log::info!("Calculating all ref vs ref distances");
-                            log::info!("Streaming out in long matrix form");
-                            if use_gpu {
-                                dists_all_stream_gpu(
-                                    &mut output_file,
-                                    &references,
-                                    None,
-                                    dist_type,
-                                    ref_completeness_vec.as_ref(),
-                                    None,
-                                    *completeness_cutoff,
-                                    gpu_device,
-                                )?;
-                            } else {
+                    let knn = knn.map(|nn| {
+                        // Self mode: a genome cannot be its own neighbour
+                        if nn >= n {
+                            log::warn!("knn={nn} is higher than number of samples={n}");
+                            n - 1
+                        } else {
+                            nn
+                        }
+                    });
+                    if use_gpu {
+                        dists_all_stream_gpu(
+                            &mut output_file,
+                            &references,
+                            None,
+                            knn,
+                            dist_type,
+                            args.quiet,
+                            ref_completeness_vec.as_ref(),
+                            None,
+                            *completeness_cutoff,
+                            gpu_device,
+                        )?;
+                    } else {
+                        match knn {
+                            None => {
+                                // Self mode (dense)
+                                log::info!("Calculating all ref vs ref distances");
+                                log::info!("Streaming out in long matrix form");
                                 self_dists_all_stream(
                                     &mut output_file,
                                     &references,
@@ -426,27 +437,23 @@ pub fn main() -> Result<(), Error> {
                                     *threads,
                                 )?;
                             }
-                        }
-                        Some(mut nn) => {
-                            // Self mode (sparse): a genome cannot be its own neighbour
-                            if nn >= n {
-                                log::warn!("knn={nn} is higher than number of samples={n}");
-                                nn = n - 1;
-                            }
-                            log::info!("Calculating sparse ref vs ref distances with {nn} nearest neighbours");
-                            let distances = self_dists_knn(
-                                &references,
-                                n,
-                                nn,
-                                dist_type,
-                                args.quiet,
-                                ref_completeness_vec.as_ref(),
-                                *completeness_cutoff,
-                            );
+                            Some(nn) => {
+                                // Self mode (sparse)
+                                log::info!("Calculating sparse ref vs ref distances with {nn} nearest neighbours");
+                                let distances = self_dists_knn(
+                                    &references,
+                                    n,
+                                    nn,
+                                    dist_type,
+                                    args.quiet,
+                                    ref_completeness_vec.as_ref(),
+                                    *completeness_cutoff,
+                                );
 
-                            log::info!("Writing out in sparse matrix form");
-                            write!(output_file, "{distances}")
-                                .expect("Error writing output distances");
+                                log::info!("Writing out in sparse matrix form");
+                                write!(output_file, "{distances}")
+                                    .expect("Error writing output distances");
+                            }
                         }
                     }
                 }
@@ -458,49 +465,53 @@ pub fn main() -> Result<(), Error> {
                             None
                         };
                     let n_query = query_db.number_samples_loaded();
-                    match knn {
-                        Some(mut nn) => {
-                            // Cross-query mode: query genomes never overlap ref genomes, so knn=n is valid
-                            if nn > n {
-                                log::warn!(
-                                    "knn={nn} is higher than number of reference samples={n}"
-                                );
-                                nn = n;
-                            }
-                            // Cross-query mode (sparse kNN)
-                            log::info!("Calculating sparse ref vs query distances with {nn} nearest neighbours");
-                            let distances = cross_dists_knn(
-                                &references,
-                                &query_db,
-                                n,
-                                n_query,
-                                nn,
-                                dist_type,
-                                args.quiet,
-                                ref_completeness_vec.as_ref(),
-                                query_completeness_vec.as_ref(),
-                                *completeness_cutoff,
-                            );
-                            log::info!("Writing out in sparse matrix form");
-                            write!(output_file, "{distances}")
-                                .expect("Error writing output distances");
+                    let knn = knn.map(|nn| {
+                        // Cross-query mode: query genomes never overlap ref genomes, so knn=n is valid
+                        if nn > n {
+                            log::warn!("knn={nn} is higher than number of reference samples={n}");
+                            n
+                        } else {
+                            nn
                         }
-                        None => {
-                            // Cross-query mode (dense, all pairs)
-                            log::info!("Calculating all ref vs query distances");
-                            log::info!("Streaming out in long matrix form");
-                            if use_gpu {
-                                dists_all_stream_gpu(
-                                    &mut output_file,
+                    });
+                    if use_gpu {
+                        dists_all_stream_gpu(
+                            &mut output_file,
+                            &references,
+                            Some(&query_db),
+                            knn,
+                            dist_type,
+                            args.quiet,
+                            ref_completeness_vec.as_ref(),
+                            query_completeness_vec.as_ref(),
+                            *completeness_cutoff,
+                            gpu_device,
+                        )?;
+                    } else {
+                        match knn {
+                            Some(nn) => {
+                                // Cross-query mode (sparse kNN)
+                                log::info!("Calculating sparse ref vs query distances with {nn} nearest neighbours");
+                                let distances = cross_dists_knn(
                                     &references,
-                                    Some(&query_db),
+                                    &query_db,
+                                    n,
+                                    n_query,
+                                    nn,
                                     dist_type,
+                                    args.quiet,
                                     ref_completeness_vec.as_ref(),
                                     query_completeness_vec.as_ref(),
                                     *completeness_cutoff,
-                                    gpu_device,
-                                )?;
-                            } else {
+                                );
+                                log::info!("Writing out in sparse matrix form");
+                                write!(output_file, "{distances}")
+                                    .expect("Error writing output distances");
+                            }
+                            None => {
+                                // Cross-query mode (dense, all pairs)
+                                log::info!("Calculating all ref vs query distances");
+                                log::info!("Streaming out in long matrix form");
                                 cross_dists_all_stream(
                                     &mut output_file,
                                     &references,

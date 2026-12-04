@@ -1,12 +1,16 @@
 use wgpu;
-use crate::distances::distance_matrix::{calc_col_idx, calc_query_indices, calc_row_idx, DistType};
+use crate::distances::distance_matrix::{
+    calc_col_idx, calc_query_indices, calc_row_idx, square_to_condensed, DistType, SparseJaccard,
+};
+use crate::distances::push_heap;
 use crate::sketch::multisketch::MultiSketch;
 use anyhow::{bail, ensure, Context};
 use flume::bounded;
 use rayon::prelude::*;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::fmt::Write as FmtWrite;
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
 
 
@@ -135,41 +139,96 @@ impl DistTile {
         }
     }
 
-    /// Formats this tile's distances in parallel chunks of text, each sent to the writer
-    /// as soon as it is ready, in no particular order (the CUDA code's consume(), dense mode).
-    /// Lines start with the ref sample if `ref_first` (query vs ref, as the CPU code), or
-    /// else with the query one (self mode: the lower index first, as the CPU code)
+    /// The CUDA code's consume(). Dense (`knn` None): formats this tile's distances in
+    /// parallel chunks of text, each sent to the writer with its number of distances as soon
+    /// as it is ready, in no particular order; lines start with the query sample in self mode
+    /// (the lower index first, as the CPU code), or else with the ref one (query vs ref, as
+    /// the CPU code). kNN: one heap per row of this tile's knn nearest neighbours, holding
+    /// global sample indices, for the caller to merge: the query samples, then (self mode,
+    /// off-diagonal) the ref samples. Both stop once `cancelled` is set
     pub fn consume(
         &self,
         distances: &[f32],
+        knn: Option<usize>,
         query_names: &[&str],
         ref_names: &[&str],
-        ref_first: bool,
-        text_tx: &SyncSender<String>,
-    ) -> anyhow::Result<()> {
+        self_mode: bool,
+        text_tx: &SyncSender<(String, usize)>,
+        cancelled: &AtomicBool,
+    ) -> anyhow::Result<Vec<BinaryHeap<SparseJaccard>>> {
+        let n_query = self.tilerange_query.len();
         let n_ref = self.tilerange_ref.len();
-        distances
-            .par_chunks(DENSE_CHUNK_SIZE)
-            .enumerate()
-            .try_for_each(|(chunk_idx, chunk)| -> anyhow::Result<()> {
-                let (mut i, mut j) = self.dist_pair_indices(chunk_idx * DENSE_CHUNK_SIZE);
-                let mut text = String::with_capacity(chunk.len() * 24);
-                for &distance in chunk {
-                    let query_name = query_names[self.tilerange_query.start + i];
-                    let ref_name = ref_names[self.tilerange_ref.start + j];
-                    if ref_first {
-                        writeln!(text, "{ref_name}\t{query_name}\t{distance}")?;
+        if let Some(knn) = knn {
+            // Parallel kNN tasks own one sample row's heap each, sharing the Rayon pool, as the
+            // CUDA code: each stored pair is read for both of its samples in self mode, avoiding
+            // locks, extra partial heaps, and distance copies. Query vs ref: query rows only
+            let n_rows = n_query + if self.diagonal || !self_mode { 0 } else { n_ref };
+            let mut heaps = vec![BinaryHeap::new(); n_rows];
+            heaps
+                .par_iter_mut()
+                .enumerate()
+                .try_for_each(|(row, heap)| -> anyhow::Result<()> {
+                    let (n_neighbours, sample_start) = if self.diagonal || row < n_query {
+                        (n_ref, self.tilerange_ref.start)
                     } else {
-                        writeln!(text, "{query_name}\t{ref_name}\t{distance}")?;
+                        (n_query, self.tilerange_query.start)
+                    };
+                    // Keep cancellation checks coarse, as in dense formatting
+                    for start in (0..n_neighbours).step_by(DENSE_CHUNK_SIZE) {
+                        if cancelled.load(Ordering::Relaxed) {
+                            bail!("GPU distance calculation cancelled");
+                        }
+                        for neighbour in start..n_neighbours.min(start + DENSE_CHUNK_SIZE) {
+                            let idx = if self.diagonal {
+                                if row == neighbour {
+                                    continue;
+                                }
+                                square_to_condensed(row.min(neighbour), row.max(neighbour), n_ref)
+                            } else if row < n_query {
+                                row * n_ref + neighbour
+                            } else {
+                                neighbour * n_ref + row - n_query
+                            };
+                            push_heap(
+                                heap,
+                                SparseJaccard(sample_start + neighbour, distances[idx]),
+                                knn,
+                            );
+                        }
                     }
-                    j += 1;
-                    if j == n_ref {
-                        i += 1;
-                        j = if self.diagonal { i + 1 } else { 0 };
+                    Ok(())
+                })?;
+            Ok(heaps)
+        } else {
+            distances
+                .par_chunks(DENSE_CHUNK_SIZE)
+                .enumerate()
+                .try_for_each(|(chunk_idx, chunk)| -> anyhow::Result<()> {
+                    if cancelled.load(Ordering::Relaxed) {
+                        bail!("GPU distance calculation cancelled");
                     }
-                }
-                text_tx.send(text).context("Distance writer stopped")
-            })
+                    let (mut i, mut j) = self.dist_pair_indices(chunk_idx * DENSE_CHUNK_SIZE);
+                    let mut text = String::with_capacity(chunk.len() * 24);
+                    for &distance in chunk {
+                        let query_name = query_names[self.tilerange_query.start + i];
+                        let ref_name = ref_names[self.tilerange_ref.start + j];
+                        if self_mode {
+                            writeln!(text, "{query_name}\t{ref_name}\t{distance}")?;
+                        } else {
+                            writeln!(text, "{ref_name}\t{query_name}\t{distance}")?;
+                        }
+                        j += 1;
+                        if j == n_ref {
+                            i += 1;
+                            j = if self.diagonal { i + 1 } else { 0 };
+                        }
+                    }
+                    text_tx
+                        .send((text, chunk.len()))
+                        .context("Distance writer stopped")
+                })?;
+            Ok(Vec::new())
+        }
     }
 }
 
@@ -183,6 +242,7 @@ pub async fn get_distances_wgpu(
     ref_sketches: &MultiSketch,
     query_sketches: Option<&MultiSketch>, // None: all-vs-all within ref_sketches (self mode)
     dist_type: &DistType,
+    inverse_ani: bool, // ANI as 1 - ANI, for kNN ranking (the CUDA code's inverse_ani)
     ref_completeness_vec: Option<&Vec<f64>>,
     query_completeness_vec: Option<&Vec<f64>>, // only read with query_sketches
     completeness_cutoff: f64,
@@ -481,6 +541,7 @@ pub async fn get_distances_wgpu(
             // Every loader must be inside the workgroup, or some words would never be copied
             ("QUERY_LOADERS", f64::from(QUERY_LOADERS.min(workgroup_size))),
             ("ANI", f64::from(u8::from(ani))),
+            ("INVERSE_ANI", f64::from(u8::from(inverse_ani))),
             ("USE_COMPLETENESS", f64::from(u8::from(use_completeness))),
             ("COMPLETENESS_CUTOFF", completeness_cutoff),
         ];
