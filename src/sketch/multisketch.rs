@@ -8,12 +8,13 @@ use std::io::{BufReader, BufWriter};
 use std::mem;
 
 use hashbrown::{HashMap, HashSet};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::hashing::HashType;
 use crate::sketch::sketch_datafile::{SketchArrayReader, SketchArrayWriter};
 use crate::sketch::{aligned_sketch_vec, aligned_sketch_vec_with_capacity, num_bins};
-use crate::sketch::{Sketch, SketchVec};
+use crate::sketch::{Sketch, SketchVec, BIN_BITS, CONTAINMENT_BITS, LEGACY_BIN_BITS};
 
 use super::sketch_datafile::append_batch;
 
@@ -55,6 +56,8 @@ pub struct MultiSketch {
     #[serde(default)]
     sketch_version: String,
     hash_type: HashType,
+    #[serde(default = "super::default_bin_bits")]
+    bin_bits: usize,
 }
 
 impl MultiSketch {
@@ -66,6 +69,7 @@ impl MultiSketch {
         sketch_size: u64,
         kmer_lengths: &[usize],
         hash_type: HashType,
+        containment: bool,
     ) -> Self {
         let mut name_map = HashMap::with_capacity(sketches.len());
         for sketch in sketches.iter() {
@@ -73,8 +77,13 @@ impl MultiSketch {
         }
 
         debug_assert!(sketch_size.is_multiple_of(u64::BITS as u64));
-        let (sketchsize64, _signs_size, usigs_size) = num_bins(sketch_size);
-        let kmer_stride = usigs_size as usize;
+        let (sketchsize64, _, _) = num_bins(sketch_size);
+        let bin_bits = if containment {
+            CONTAINMENT_BITS
+        } else {
+            BIN_BITS
+        };
+        let kmer_stride = sketchsize64 as usize * bin_bits;
         Self {
             sketch_size,
             sketchsize64,
@@ -88,6 +97,7 @@ impl MultiSketch {
             sample_stride: kmer_stride * kmer_lengths.len(),
             sketch_version: env!("CARGO_PKG_VERSION").to_string(),
             hash_type,
+            bin_bits,
         }
     }
 
@@ -110,10 +120,19 @@ impl MultiSketch {
         }
 
         debug_assert!(sketch_size.is_multiple_of(u64::BITS as u64));
-        let (sketchsize64, _signs_size, usigs_size) = num_bins(sketch_size);
-        let kmer_stride = usigs_size as usize;
+        let (sketchsize64, _signs_size, _usigs_size) = num_bins(sketch_size);
+        let bin_bits = if sketches
+            .first()
+            .is_some_and(|sketch| !sketch.occupied_bins.is_empty())
+        {
+            CONTAINMENT_BITS
+        } else {
+            BIN_BITS
+        };
+        let kmer_stride = sketchsize64 as usize * bin_bits;
 
-        let mut sketch_bins = aligned_sketch_vec_with_capacity(sketches.len() * kmer_stride);
+        let mut sketch_bins =
+            aligned_sketch_vec_with_capacity(sketches.len() * kmer_stride * kmer_lengths.len());
         for sketch in sketches.iter_mut() {
             sketch_bins.extend_from_slice(&sketch.get_usigs());
         }
@@ -131,6 +150,7 @@ impl MultiSketch {
             sample_stride: kmer_stride * kmer_lengths.len(),
             sketch_version: env!("CARGO_PKG_VERSION").to_string(),
             hash_type,
+            bin_bits,
         }
     }
 
@@ -219,6 +239,127 @@ impl MultiSketch {
     /// mode) or merged against a new-format database.
     pub fn is_legacy_format(&self) -> bool {
         parse_version(&self.sketch_version).is_none_or(|version| version < MIN_SKETCH_VERSION)
+    }
+
+    /// Number of retained hash bits, including the historical legacy width.
+    pub fn bin_bits(&self) -> usize {
+        if self.is_legacy_format() {
+            LEGACY_BIN_BITS
+        } else {
+            self.bin_bits
+        }
+    }
+
+    /// Whether these are non-densified containment references.
+    pub fn is_containment(&self) -> bool {
+        self.bin_bits == CONTAINMENT_BITS
+    }
+
+    /// Reject a containment reference in an ordinary comparison command.
+    pub fn reject_containment(&self) -> Result<()> {
+        super::check_containment_mode(self.is_containment(), false)
+    }
+
+    /// Require current-generation containment references.
+    pub fn require_containment(&self) -> Result<()> {
+        super::check_containment_mode(self.is_containment() && !self.is_legacy_format(), true)?;
+        anyhow::ensure!(
+            self.hash_type == HashType::DNA,
+            "Containment supports DNA only"
+        );
+        Ok(())
+    }
+
+    /// Shared strand policy for a containment reference collection.
+    pub fn strand_policy(&self) -> Result<bool> {
+        let rc = self.sketch_metadata.first().is_none_or(|sketch| sketch.rc);
+        anyhow::ensure!(
+            self.sketch_metadata.iter().all(|sketch| sketch.rc == rc),
+            "Containment reference samples have inconsistent strand settings"
+        );
+        Ok(rc)
+    }
+
+    fn occupancy(&self, sample: usize, k_idx: usize) -> &[u64] {
+        let sample = self
+            .block_reindex
+            .as_ref()
+            .map_or(sample, |map| map[sample]);
+        let start = k_idx * self.sketchsize64 as usize;
+        &self.sketch_metadata[sample].occupied_bins[start..start + self.sketchsize64 as usize]
+    }
+
+    /// Occupied-reference-bin denominators for a requested k.
+    pub fn containment_sizes(&self, k: usize) -> Result<Vec<u64>> {
+        self.require_containment()?;
+        let k_idx = self
+            .get_k_idx(k)
+            .ok_or_else(|| anyhow::anyhow!("K-mer size {k} not found in file"))?;
+        Ok((0..self.number_samples_loaded())
+            .map(|sample| {
+                self.occupancy(sample, k_idx)
+                    .iter()
+                    .map(|word| word.count_ones() as u64)
+                    .sum()
+            })
+            .collect())
+    }
+
+    /// Stream initialized query hashes, matching each occupied bin at most once.
+    /// Small reused batches amortize Rayon scheduling across reference samples.
+    pub fn containment<I: Iterator<Item = u64>>(
+        &self,
+        mut hashes: I,
+        k: usize,
+    ) -> Result<Vec<u64>> {
+        self.require_containment()?;
+        let k_idx = self
+            .get_k_idx(k)
+            .ok_or_else(|| anyhow::anyhow!("K-mer size {k} not found in file"))?;
+        let n = self.number_samples_loaded();
+        let words = self.sketchsize64 as usize;
+        if n == 0 || words == 0 {
+            return Ok(vec![0; n]);
+        }
+        let mut matched = vec![0_u64; n * words];
+        let mut batch = Vec::with_capacity(4096);
+        loop {
+            batch.clear();
+            batch.extend(
+                hashes
+                    .by_ref()
+                    .take(4096)
+                    .map(|hash| (Sketch::bin_index(hash, self.sketch_size), hash as u32)),
+            );
+            if batch.is_empty() {
+                break;
+            }
+            matched
+                .par_chunks_mut(words)
+                .enumerate()
+                .for_each(|(sample, matches)| {
+                    let bins = self.get_sketch_slice(sample, k_idx);
+                    let occupied = self.occupancy(sample, k_idx);
+                    for &(bin, fingerprint) in &batch {
+                        let word = bin / 64;
+                        let mask = 1_u64 << (bin % 64);
+                        if (matches[word] | !occupied[word]) & mask != 0 {
+                            continue;
+                        }
+                        let planes = &bins[word * CONTAINMENT_BITS..(word + 1) * CONTAINMENT_BITS];
+                        // Fail fast on differing bits; no reconstructed reference copy.
+                        if planes.iter().enumerate().all(|(bit, plane)| {
+                            ((plane >> (bin % 64)) & 1) as u32 == (fingerprint >> bit) & 1
+                        }) {
+                            matches[word] |= mask;
+                        }
+                    }
+                });
+        }
+        Ok(matched
+            .par_chunks(words)
+            .map(|sample| sample.iter().map(|word| word.count_ones() as u64).sum())
+            .collect())
     }
 
     /// The stored metadata for each loaded sketch
@@ -320,6 +461,8 @@ impl MultiSketch {
             && self.sketch_size == sketch2.sketch_size
             && self.get_hash_type() == sketch2.get_hash_type()
             && self.is_legacy_format() == sketch2.is_legacy_format()
+            && self.bin_bits() == sketch2.bin_bits()
+            && (!self.is_containment() || self.strand_policy().ok() == sketch2.strand_policy().ok())
     }
 
     /// Checks for append compatibility with another [`MultiSketch`] object
@@ -344,7 +487,7 @@ impl MultiSketch {
     pub fn merge_sketches(&mut self, sketch2: &Self) -> &mut Self {
         // First metadata
         let offset = self.sketch_metadata.len();
-        for sketch in sketch2.sketch_metadata.iter() {
+        for (idx, sketch) in sketch2.sketch_metadata.iter().enumerate() {
             if self.name_map.contains_key(sketch.name()) {
                 panic!(
                     "{} appears in both databases. Cannot merge sketches.",
@@ -352,7 +495,7 @@ impl MultiSketch {
                 );
             } else {
                 let mut temp_sketch: Sketch = sketch.clone();
-                let new_index = temp_sketch.get_index() + offset;
+                let new_index = idx + offset;
                 temp_sketch.set_index(new_index);
                 self.name_map
                     .insert(temp_sketch.name().to_string(), new_index);
@@ -461,12 +604,14 @@ impl fmt::Debug for MultiSketch {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(
             f,
-            "sketch_version={}\nsequence_type={:?}\nsketch_size={}\nn_samples={}\nkmers={:?}\ninverted=false",
+            "sketch_version={}\nsequence_type={:?}\nsketch_size={}\nn_samples={}\nkmers={:?}\nbin_bits={}\ncontainment={}\ninverted=false",
             self.sketch_version,
             self.hash_type,
             self.sketch_size,
             self.sketch_metadata.len(),
             self.kmer_lengths,
+            self.bin_bits(),
+            self.is_containment(),
         )
     }
 }
@@ -571,5 +716,36 @@ impl PartialEq for MultiSketch {
             );
         }
         metadata_match
+    }
+}
+
+#[cfg(test)]
+mod containment_tests {
+    use super::*;
+
+    #[test]
+    fn maximum_fingerprint_is_distinct_from_empty_bins() {
+        let hash = 0x1234_ffff_ffff_u64;
+        let mut signs = [u64::MAX; 64];
+        signs[0] = hash;
+        let mut bins = crate::sketch::aligned_sketch_vec_filled(CONTAINMENT_BITS, 0);
+        Sketch::fill_usigs::<CONTAINMENT_BITS>(&mut bins, &signs);
+        let sketch = Sketch {
+            usigs: bins,
+            occupied_bins: vec![1],
+            ..Sketch::default()
+        };
+        let mut index = MultiSketch::from_sketches(&mut vec![sketch], 64, &[3], HashType::DNA);
+        let empty_bin_hash = (63_u64 << 58) | u32::MAX as u64;
+        assert_eq!(index.containment_sizes(3).unwrap(), vec![1]);
+        assert_eq!(
+            index
+                .containment([hash, hash, empty_bin_hash].into_iter(), 3)
+                .unwrap(),
+            vec![1]
+        );
+        index.sketch_metadata[0].occupied_bins[0] = 0;
+        assert_eq!(index.containment_sizes(3).unwrap(), vec![0]);
+        assert_eq!(index.containment([hash].into_iter(), 3).unwrap(), vec![0]);
     }
 }

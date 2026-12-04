@@ -8,10 +8,6 @@ use aligned_vec::{AVec, ConstAlign};
 #[cfg(not(target_arch = "wasm32"))]
 use indicatif::ParallelProgressIterator;
 #[cfg(not(target_arch = "wasm32"))]
-use needletail::parse_fastx_file;
-#[cfg(not(target_arch = "wasm32"))]
-use needletail::parser::Format;
-#[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -26,8 +22,6 @@ use crate::hashing::aahash_iterator::AaHashIterator;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::io::InputFastx;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::io::NeedletailIterator;
-#[cfg(not(target_arch = "wasm32"))]
 use crate::utils::get_progress_bar;
 
 pub mod multisketch;
@@ -38,6 +32,25 @@ use self::sketch_datafile::SketchArrayWriter;
 
 /// Bin bits (lowest of 64-bits to keep)
 pub const BIN_BITS: usize = 16;
+/// Retained hash width for non-densified containment references.
+pub const CONTAINMENT_BITS: usize = 32;
+
+pub(crate) fn default_bin_bits() -> usize {
+    BIN_BITS
+}
+
+pub(crate) fn check_containment_mode(found: bool, expected: bool) -> anyhow::Result<()> {
+    if found != expected {
+        let message = if expected {
+            "Containment requires references built with sketch --containment or inverted build --containment; ordinary and legacy references are unsupported"
+        } else {
+            "This comparison command rejects containment references; use distance instead"
+        };
+        log::error!("{message}");
+        anyhow::bail!(message);
+    }
+    Ok(())
+}
 /// Legacy bin-packing width used by `.skd`/`.skm` databases written before
 /// v0.4.0 (see [`multisketch::MIN_SKETCH_VERSION`]), prior to the `BIN_BITS`
 /// 14->16 change. Distance-calculation use only — there is no code path
@@ -104,6 +117,8 @@ pub struct SketchingOpts {
     pub min_qual: u8,
     /// Is the input reads?
     pub is_reads: bool,
+    /// Retain 32-bit hashes without densification for containment.
+    pub containment: bool,
 }
 
 impl Default for SketchingOpts {
@@ -118,6 +133,7 @@ impl Default for SketchingOpts {
             min_count: crate::cli::DEFAULT_MINCOUNT,
             min_qual: crate::cli::DEFAULT_MINQUAL,
             is_reads: false,
+            containment: false,
         }
     }
 }
@@ -141,6 +157,9 @@ pub struct Sketch {
     pub acgt: [usize; 4],
     /// Number of non-ACGT bases
     pub non_acgt: usize,
+    /// Occupancy bits, stored as k-major groups of 64 bins for containment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub occupied_bins: Vec<u64>,
 }
 
 impl Default for Sketch {
@@ -155,6 +174,7 @@ impl Default for Sketch {
             densified: false,
             acgt: [0; 4],
             non_acgt: 0,
+            occupied_bins: Vec::new(),
         }
     }
 }
@@ -169,15 +189,25 @@ impl Sketch {
         sketch_size: u64,
         rc: bool,
         min_count: u16,
+        containment: bool,
     ) -> anyhow::Result<Self> {
-        let (_sketchsize64, num_bins, usigs_size) = num_bins(sketch_size);
+        let (sketchsize64, num_bins, _) = num_bins(sketch_size);
+        let width = if containment {
+            CONTAINMENT_BITS
+        } else {
+            BIN_BITS
+        };
+        let usigs_size = sketchsize64 * width as u64;
+        let mut occupied_bins = Vec::with_capacity(if containment {
+            sketchsize64 as usize * kmer_lengths.len()
+        } else {
+            0
+        });
         let flattened_size_u64 = usigs_size as usize * kmer_lengths.len();
-        let mut usigs = aligned_sketch_vec_with_capacity(flattened_size_u64);
+        let mut usigs = aligned_sketch_vec_filled(flattened_size_u64, 0);
 
-        let mut read_filter = if seq_hashes.reads() {
-            let mut filter = KmerFilter::new(min_count);
-            filter.init();
-            Some(filter)
+        let mut read_filter = if seq_hashes.reads() && min_count > 1 {
+            Some(KmerFilter::new(min_count))
         } else {
             None
         };
@@ -185,17 +215,39 @@ impl Sketch {
         // Build the sketches across k-mer lengths
         let mut minhash_sum = 0.0;
         let mut densified = false;
-        for k in kmer_lengths {
+        for (k_idx, k) in kmer_lengths.iter().enumerate() {
             log::debug!("Running sketching at k={k}");
-            let (signs, k_densified) = Self::get_signs(seq_hashes, *k, &mut read_filter, num_bins)?;
-            densified |= k_densified;
-            minhash_sum += (signs[0] as f64) / (u64::MAX as f64);
+            let mut signs = Self::get_signs_no_densify(seq_hashes, *k, &mut read_filter, num_bins)?;
+            anyhow::ensure!(
+                signs.iter().any(|&h| h != u64::MAX),
+                "{name} has no eligible k-mers at k={k}"
+            );
+            if containment {
+                occupied_bins.extend(signs.as_chunks::<64>().0.iter().map(|chunk| {
+                    chunk
+                        .iter()
+                        .enumerate()
+                        .fold(0, |bits, (i, &h)| bits | (u64::from(h != u64::MAX) << i))
+                }));
+            } else {
+                densified |= Self::densify_bin(&mut signs);
+            }
+            let minimum = if containment {
+                *signs.iter().min().unwrap()
+            } else {
+                signs[0]
+            };
+            minhash_sum += (minimum as f64) / (u64::MAX as f64);
 
             // Transpose the bins and save to the sketch map
             log::debug!("Transposing bins");
-            let mut kmer_usigs = aligned_sketch_vec_filled(usigs_size as usize, 0);
-            Self::fill_usigs(&mut kmer_usigs, &signs);
-            usigs.append(&mut kmer_usigs);
+            let start = k_idx * usigs_size as usize;
+            let kmer_usigs = &mut usigs[start..start + usigs_size as usize];
+            if containment {
+                Self::fill_usigs::<CONTAINMENT_BITS>(kmer_usigs, &signs);
+            } else {
+                Self::fill_usigs::<BIN_BITS>(kmer_usigs, &signs);
+            }
         }
         let (reads, acgt, non_acgt) = seq_hashes.sketch_data();
 
@@ -216,6 +268,7 @@ impl Sketch {
             densified,
             acgt,
             non_acgt,
+            occupied_bins,
         })
     }
 
@@ -226,17 +279,11 @@ impl Sketch {
         filter: &mut Option<KmerFilter>,
         num_bins: u64,
     ) -> anyhow::Result<(Vec<u64>, bool)> {
-        // Setup storage for each k
-        let mut signs = vec![u64::MAX; num_bins as usize];
-        if let Some(read_filter) = filter {
-            read_filter.clear();
-        }
-        seq_hashes.set_k(kmer_size)?;
-
-        // Calculate bin minima across all sequence
-        for hash in seq_hashes.iter() {
-            Self::bin_sign(&mut signs, hash, num_bins, filter);
-        }
+        let mut signs = Self::get_signs_no_densify(seq_hashes, kmer_size, filter, num_bins)?;
+        anyhow::ensure!(
+            signs.iter().any(|&h| h != u64::MAX),
+            "No eligible k-mers at k={kmer_size}"
+        );
         // Densify
         let densified = Self::densify_bin(&mut signs);
         Ok((signs, densified))
@@ -298,7 +345,7 @@ impl Sketch {
     }
 
     #[inline(always)]
-    fn bin_index(sign: u64, num_bins: u64) -> usize {
+    pub(crate) fn bin_index(sign: u64, num_bins: u64) -> usize {
         (((sign as u128) * (num_bins as u128)) >> u64::BITS) as usize
     }
 
@@ -307,12 +354,12 @@ impl Sketch {
         (x & (1_u64 << pos)) >> pos
     }
 
-    fn fill_usigs(usigs: &mut [u64], signs: &[u64]) {
+    fn fill_usigs<const BB: usize>(usigs: &mut [u64], signs: &[u64]) {
         debug_assert_eq!(signs.len() % (u64::BITS as usize), 0);
-        debug_assert_eq!(usigs.len(), signs.len() / (u64::BITS as usize) * BIN_BITS);
+        debug_assert_eq!(usigs.len(), signs.len() / (u64::BITS as usize) * BB);
 
         for (usig_chunk, sign_chunk) in usigs
-            .as_chunks_mut::<BIN_BITS>()
+            .as_chunks_mut::<BB>()
             .0
             .iter_mut()
             .zip(signs.as_chunks::<{ u64::BITS as usize }>().0.iter())
@@ -347,7 +394,7 @@ impl Sketch {
             minval = minval.min(*sign);
             maxval = maxval.max(*sign);
         }
-        if maxval != u64::MAX {
+        if minval == u64::MAX || maxval != u64::MAX {
             false
         } else {
             for i in 0..signs.len() {
@@ -517,9 +564,6 @@ pub fn sketch_data<I: Iterator<Item = (Vec<u8>, Option<Vec<u8>>)>>(
         } else {
             opts.name.to_string()
         };
-        if hash_it.seq_len() == 0 {
-            return Err(anyhow::anyhow!("{sample_name} has no valid sequence"));
-        }
         // Run the sketching
         let sketch = Sketch::new(
             &mut **hash_it,
@@ -528,8 +572,12 @@ pub fn sketch_data<I: Iterator<Item = (Vec<u8>, Option<Vec<u8>>)>>(
             opts.sketch_size,
             opts.add_rc,
             opts.min_count,
-        )?;
-        sketches.push(sketch);
+            opts.containment,
+        );
+        match sketch {
+            Ok(sketch) => sketches.push(sketch),
+            Err(err) => log::warn!("Skipping {sample_name}: {err}"),
+        }
     }
     Ok(sketches)
 }
@@ -548,9 +596,15 @@ pub fn sketch_files(
     min_count: u16,
     min_qual: u8,
     quiet: bool,
+    containment: bool,
 ) -> Vec<Sketch> {
     let bin_stride = 1;
-    let kmer_stride = sketch_size as usize * BIN_BITS;
+    let width = if containment {
+        CONTAINMENT_BITS
+    } else {
+        BIN_BITS
+    };
+    let kmer_stride = sketch_size.div_ceil(64) as usize * width;
     let sample_stride = kmer_stride * k.len();
 
     // Open output file
@@ -574,25 +628,8 @@ pub fn sketch_files(
                 .map(|(_idx, (name, fastxvec))| {
                     // Read in sequence and set up rolling hash by alphabet type
 
-                    let reads = if seq_type == &HashType::DNA {
-                        // Check if we're working with reads, and initalise the filter if so
-                        let mut reader_peek = parse_fastx_file(fastxvec[0].clone())
-                            .unwrap_or_else(|_| panic!("Invalid path/file: {}", fastxvec[0]));
-                        let seq_peek = reader_peek
-                            .next()
-                            .expect("Invalid FASTA/Q record")
-                            .expect("Invalid FASTA/Q record");
-                        let mut reads = false;
-                        if seq_peek.format() == Format::Fastq {
-                            reads = true;
-                            if fastxvec.len() > 2 {
-                                panic!("Input files are reads, but there are more than two input files");
-                            }
-                        }
-                        reads
-                    } else {
-                        false
-                    };
+                    let (mut records_readers, reads) = crate::io::open_fastx_files(fastxvec)
+                        .unwrap_or_else(|err| panic!("Unable to read {name}: {err}"));
 
                     let opts = SketchingOpts {
                         name: name.clone(),
@@ -604,18 +641,10 @@ pub fn sketch_files(
                         add_rc: rc,
                         min_count,
                         min_qual,
+                        containment,
                     };
 
-                    let mut records_readers = fastxvec.iter().map(|file| {
-                        let reader = parse_fastx_file(file).unwrap_or_else(|_| panic!("Invalid path/file: {file}"));
-                        NeedletailIterator::new(reader)
-                    }).collect::<Vec<NeedletailIterator>>();
-
-
-                    sketch_data(
-                        &mut records_readers,
-                        opts,
-                    ).unwrap()
+                    sketch_data(&mut records_readers, opts).unwrap()
                 })
                 .for_each_with(tx, |tx, sketch| {
                     // Emit the sketch results to the writer thread
