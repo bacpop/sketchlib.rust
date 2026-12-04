@@ -340,12 +340,12 @@ fn self_dists_all_stream_generic<const BB: usize, W: IoWrite + Send>(
 
 /// GPU (wgpu) variant of [`self_dists_all_stream`] and [`self_dists_knn`] (`query_sketches`
 /// = None), and of [`cross_dists_all_stream`] and [`cross_dists_knn`], for Jaccard distances
-/// and ANI, on GPU `gpu_device` of [`available_gpus`] (None: wgpu's choice); the CUDA code's
-/// self_dists_stream(). `None` streams every pair in the CPU's line format, tile by tile and
-/// chunk by chunk, in no global order; `Some(k)` selects kNN, written as the CPU's sparse
-/// matrix, where neighbours tied at the k-th distance may differ from the CPU's (they're
-/// visited in another order). Dense mode needs at least two Rayon workers, with one
-/// reserved for the writer (set_threads_with_writer()); kNN needs no reservation.
+/// and ANI, on GPU `gpu_device` of [`available_gpus`] (None: wgpu's choice). `None` streams
+/// every pair in the CPU's line format, tile by tile and chunk by chunk, in no global order;
+/// `Some(k)` selects kNN, written as the CPU's sparse matrix, where neighbours tied at the
+/// k-th distance may differ from the CPU's (they're visited in another order). Dense mode
+/// needs at least two Rayon workers, with one reserved for the writer
+/// (set_threads_with_writer()); kNN needs no reservation.
 #[cfg(feature = "wgpu")]
 pub fn dists_all_stream_gpu<W: IoWrite + Send>(
     writer: &mut W,
@@ -362,8 +362,7 @@ pub fn dists_all_stream_gpu<W: IoWrite + Send>(
     let self_mode = query_sketches.is_none();
     let n_ref = ref_sketches.number_samples_loaded();
     if let Some(knn) = knn {
-        // As the CUDA code's check; the CLI clamps knn first. A genome cannot be its own
-        // neighbour in self mode
+        // The CLI clamps knn first. A genome cannot be its own neighbour in self mode
         let max_knn = if self_mode { n_ref.saturating_sub(1) } else { n_ref };
         if knn == 0 || knn > max_knn {
             bail!("GPU kNN requires knn between 1 and {max_knn}");
@@ -439,7 +438,7 @@ pub fn dists_all_stream_gpu<W: IoWrite + Send>(
             ref_sketches,
             query_sketches,
             &dist_type,
-            knn.is_some(), // inverse_ani, as the CUDA code
+            knn.is_some(), // inverse_ani
             ref_completeness_vec,
             query_completeness_vec,
             completeness_cutoff,
@@ -453,7 +452,7 @@ pub fn dists_all_stream_gpu<W: IoWrite + Send>(
                         tile.consume(dists, knn, query_names, &ref_names, false, &text_tx, &cancelled)?
                     }
                 };
-                // Serial merge into the global heaps, as the CUDA code's dispatcher
+                // Serial merge into the global heaps
                 if let Some(knn) = knn {
                     let n_query = tile.tilerange_query.len();
                     for (row, local_heap) in local_heaps.into_iter().enumerate() {
@@ -474,7 +473,7 @@ pub fn dists_all_stream_gpu<W: IoWrite + Send>(
         // Only a failing writer has set it so far
         let writer_failed = cancelled.load(Ordering::Relaxed);
         if gpu_result.is_err() {
-            // Stops the writer before the chunks still queued, as the CUDA code
+            // Stops the writer before the chunks still queued
             cancelled.store(true, Ordering::Relaxed);
         }
         drop(text_tx);

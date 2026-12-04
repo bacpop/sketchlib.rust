@@ -16,13 +16,12 @@ use std::sync::mpsc::SyncSender;
 
 use wgpu::util::DeviceExt; // This helps you creating and initialising a buffer, either for reading or writing
 
-// Invocations per workgroup that copy the query sketch into workgroup memory: CUDA's
-// warp_size (gpu.hpp). Could later be set from the adapter's subgroup size, so that we're adaptive on them. This could enhance performance on the different platforms
+// Invocations per workgroup that copy the query sketch into workgroup memory. Could later be set from the adapter's subgroup size, so that we're adaptive on them. This could enhance performance on the different platforms
 // I read that Intel's can go as low as 8, whereas AMD by default (and actually the ONLY valid value for older GPUs, IIRC) uses 64.
 const QUERY_LOADERS: u32 = 32;
 
-// CUDA's block size (dist.cu:335-336): used to size the tile ranges, so it always fits,
-// and for the interleaving
+// Default workgroup size: used to size the tile ranges, so it always fits, and for the
+// interleaving
 const DEFAULT_WORKGROUP_SIZE: u32 = 256;
 // Smallest workgroup size tile_workgroup_size() may choose, so that the cap on resident
 // workgroups per compute unit doesn't limit occupancy (see the notes there)
@@ -31,15 +30,14 @@ const MIN_WORKGROUP_SIZE: u32 = 128;
 // DEFAULT_WORKGROUP_SIZE for every tile. This could, in principle, be useful but I think other aspects
 // like memory usage affect. On my Intel it wasn't worth vs fixed 256 with large indices.
 const CHOOSE_WORKGROUP_SIZE_PER_TILE: bool = false;
-// Most samples per tile range (the CUDA code's "sketch block"), as its default
-// --max-sketch-batch. The device limits can lower it (max_tilerange_size())
+// Most samples per tile range. The device limits can lower it (max_tilerange_size())
 const MAX_TILERANGE_SIZE: usize = 10_000;
-// Tiles queued on the GPU at once, as the CUDA code's MAX_IN_FLIGHT_TILES. With wgpu's
-// single queue and one tile formatted at a time, 2 would already overlap the CPU and the
-// GPU; the extra slots absorb tiles of different lengths (diagonal ones have about half the
-// pairs), at one largest-tile staging buffer each
+// Tiles queued on the GPU at once. With wgpu's single queue and one tile formatted at a
+// time, 2 would already overlap the CPU and the GPU; the extra slots absorb tiles of
+// different lengths (diagonal ones have about half the pairs), at one largest-tile staging
+// buffer each
 const MAX_IN_FLIGHT_TILES: usize = 4;
-// Distances per chunk of formatted text, as the CUDA code's DENSE_CHUNK_SIZE
+// Distances per chunk of formatted text
 const DENSE_CHUNK_SIZE: usize = 1000;
 
 #[repr(C, align(16))]
@@ -106,8 +104,8 @@ struct RefSideBuffers {
     interleave_bg: wgpu::BindGroup,
 }
 
-/// One pair of tile ranges, computed in one dispatch (the CUDA code's `DistTile`).
-/// Rows are tilerange_query and columns tilerange_ref, as in pp-sketchlib's kernel
+/// One pair of tile ranges, computed in one dispatch. Rows are tilerange_query and
+/// columns tilerange_ref
 pub struct DistTile {
     /// Samples of the rows
     pub tilerange_query: Range<usize>,
@@ -128,7 +126,7 @@ impl DistTile {
         }
     }
 
-    // Tile-local (query, ref) indices of distance `idx`, as the CUDA code's dist_pair_indices()
+    // Tile-local (query, ref) indices of distance `idx`
     fn dist_pair_indices(&self, idx: usize) -> (usize, usize) {
         let n_ref = self.tilerange_ref.len();
         if self.diagonal {
@@ -139,13 +137,13 @@ impl DistTile {
         }
     }
 
-    /// The CUDA code's consume(). Dense (`knn` None): formats this tile's distances in
-    /// parallel chunks of text, each sent to the writer with its number of distances as soon
-    /// as it is ready, in no particular order; lines start with the query sample in self mode
-    /// (the lower index first, as the CPU code), or else with the ref one (query vs ref, as
-    /// the CPU code). kNN: one heap per row of this tile's knn nearest neighbours, holding
-    /// global sample indices, for the caller to merge: the query samples, then (self mode,
-    /// off-diagonal) the ref samples. Both stop once `cancelled` is set
+    /// Dense (`knn` None): formats this tile's distances in parallel chunks of text, each
+    /// sent to the writer with its number of distances as soon as it is ready, in no
+    /// particular order; lines start with the query sample in self mode (the lower index
+    /// first, as the CPU code), or else with the ref one (query vs ref, as the CPU code).
+    /// kNN: one heap per row of this tile's knn nearest neighbours, holding global sample
+    /// indices, for the caller to merge: the query samples, then (self mode, off-diagonal)
+    /// the ref samples. Both stop once `cancelled` is set
     pub fn consume(
         &self,
         distances: &[f32],
@@ -159,9 +157,9 @@ impl DistTile {
         let n_query = self.tilerange_query.len();
         let n_ref = self.tilerange_ref.len();
         if let Some(knn) = knn {
-            // Parallel kNN tasks own one sample row's heap each, sharing the Rayon pool, as the
-            // CUDA code: each stored pair is read for both of its samples in self mode, avoiding
-            // locks, extra partial heaps, and distance copies. Query vs ref: query rows only
+            // Parallel kNN tasks own one sample row's heap each, sharing the Rayon pool: each
+            // stored pair is read for both of its samples in self mode, avoiding locks, extra
+            // partial heaps, and distance copies. Query vs ref: query rows only
             let n_rows = n_query + if self.diagonal || !self_mode { 0 } else { n_ref };
             let mut heaps = vec![BinaryHeap::new(); n_rows];
             heaps
@@ -234,15 +232,15 @@ impl DistTile {
 
 
 /// Jaccard distances (or ANI), all-vs-all within `ref_sketches` (self mode) or between
-/// `query_sketches` and `ref_sketches`, computed tile by tile as in the CUDA code, with up
-/// to MAX_IN_FLIGHT_TILES tiles queued on the GPU. `on_tile` gets every tile's distances as
+/// `query_sketches` and `ref_sketches`, computed tile by tile, with up to
+/// MAX_IN_FLIGHT_TILES tiles queued on the GPU. `on_tile` gets every tile's distances as
 /// soon as they are read back, in the kernel's dist_idx order within the tile
 // TODO: subject to a potential renaming to make everything more uniform and synch with CPU's and CUDA's code, so that it's not a nightmare to support all
 pub async fn get_distances_wgpu(
     ref_sketches: &MultiSketch,
     query_sketches: Option<&MultiSketch>, // None: all-vs-all within ref_sketches (self mode)
     dist_type: &DistType,
-    inverse_ani: bool, // ANI as 1 - ANI, for kNN ranking (the CUDA code's inverse_ani)
+    inverse_ani: bool, // ANI as 1 - ANI, for kNN ranking
     ref_completeness_vec: Option<&Vec<f64>>,
     query_completeness_vec: Option<&Vec<f64>>, // only read with query_sketches
     completeness_cutoff: f64,
@@ -316,14 +314,14 @@ pub async fn get_distances_wgpu(
     let default_workgroup_size =
         DEFAULT_WORKGROUP_SIZE.min(max_workgroup_size) / subgroup_size * subgroup_size;
 
-    // Sketches as stored, [sample][k-mer][bin]: CUDA's get_strides() (the same for both
-    // sets, as they are compatible)
+    // Sketches as stored, [sample][k-mer][bin] (the same strides for both sets, as they are
+    // compatible)
     let (_, n_bins, words_per_sample) = ref_sketches.get_strides();
     let n_kmers = ref_sketches.kmer_lengths().len();
 
-    // Tiles, as the CUDA code's DistTile: tile ranges balanced to at most
-    // max_tilerange_size() samples, so that every tile fits this device in one dispatch.
-    // Self mode takes the upper triangle of tiles; query vs ref, every pair of tile ranges
+    // Tiles: tile ranges balanced to at most max_tilerange_size() samples, so that every
+    // tile fits this device in one dispatch. Self mode takes the upper triangle of tiles;
+    // query vs ref, every pair of tile ranges
     let max_size = max_tilerange_size(&limits, default_workgroup_size, words_per_sample)?;
     let tileranges_query = balanced_tileranges(n_query, max_size);
     let tileranges_ref = if self_mode {
@@ -332,7 +330,8 @@ pub async fn get_distances_wgpu(
         balanced_tileranges(n_ref, max_size)
     };
     let tiles = make_tiles(&tileranges_query, &tileranges_ref, self_mode);
-    // Per tile, the workgroup size with the fewest idle invocations, or CUDA's for every tile
+    // Per tile, the workgroup size with the fewest idle invocations, or the default one for
+    // every tile
     let tile_workgroup_sizes = tiles
         .iter()
         .map(|tile| {
@@ -360,9 +359,8 @@ pub async fn get_distances_wgpu(
     let query_strides = tilerange_strides(query_sketches, tileranges_query[0].len(), bin_bits)?;
     let ref_strides = tilerange_strides(ref_sketches, tileranges_ref[0].len(), bin_bits)?;
 
-    // Single k-mer: CUDA would pass `ref + k_idx * kmer_stride`, `kmers + k_idx` and
-    // kmer_n = 1. WGSL has no pointer arithmetic, so the offset goes into the binding.
-    // We essentially pass as buffer the vector of k values.
+    // Single k-mer (kmer_n = 1): WGSL has no pointer arithmetic, so the selected k-mer's
+    // offset goes into the binding. We essentially pass as buffer the vector of k values.
     let kmers = [u32::try_from(ref_sketches.kmer_lengths()[k_idx])?];
     let kmer_offset = |strides: &SketchStrides| -> anyhow::Result<u64> {
         let offset = u64::try_from(k_idx)? * u64::from(strides.kmer_stride) * std::mem::size_of::<u64>() as u64;
@@ -407,7 +405,7 @@ pub async fn get_distances_wgpu(
         _ => vec![1.0],
     };
 
-    // Query sketch in workgroup memory if it fits, as CUDA's check_shared_size()
+    // Query sketch in workgroup memory if it fits
     // Right now, "query" is also a reference, because we only have all vs all
     let query_words = query_strides.sketchsize64 * query_strides.bbits;
     let query_bytes = u64::from(query_words) * std::mem::size_of::<u64>() as u64;
@@ -439,7 +437,7 @@ pub async fn get_distances_wgpu(
     //     },
     // );
 
-    // The CUDA code's interleave_sketches kernel
+    // The interleaving kernel (interleave_sketches.wgsl)
     let interleave_shader =
         device.create_shader_module(wgpu::include_wgsl!("interleave_sketches.wgsl"));
     let interleave_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -478,8 +476,8 @@ pub async fn get_distances_wgpu(
     let input_parameters_gpu = create_gpu_buffer("input_parameters_gpu", std::mem::size_of::<DistanceParams>() as u64, use_uniform);
     let interleave_query_params_gpu = create_gpu_buffer("interleave_query_params_gpu", std::mem::size_of::<InterleaveParams>() as u64, use_uniform);
 
-    // The tile's query tile range as stored (the CUDA code's h2d() of query_bins), and
-    // interleaved by interleave_sketches.wgsl. The ref side's are created further down
+    // The tile's query tile range as stored, and interleaved by interleave_sketches.wgsl.
+    // The ref side's are created further down
     let tilerange_query_raw_gpu = create_gpu_buffer("tilerange_query_raw_gpu", raw_bytes(&tileranges_query), use_input);
     let tilerange_query_gpu = create_gpu_buffer("tilerange_query_gpu", interleaved_words(&query_strides) * word_bytes, wgpu::BufferUsages::STORAGE);
 
@@ -490,7 +488,7 @@ pub async fn get_distances_wgpu(
         usage: use_input,
     });
 
-    // the completeness, of every sample (as the CUDA code: tiles index it with their offsets)
+    // the completeness, of every sample (tiles index it with their offsets)
     let input_completeness_gpu = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("input_completeness_gpu"),
         contents: bytemuck::cast_slice(&completeness),
@@ -498,8 +496,7 @@ pub async fn get_distances_wgpu(
     });
 
     let output_dists_gpu = create_gpu_buffer("output_dists_gpu", output_bytes, use_output);
-    // One staging buffer per tile in flight, as the CUDA code's pinned host outputs: the CPU
-    // reads one while the GPU fills the others
+    // One staging buffer per tile in flight: the CPU reads one while the GPU fills the others
     let n_slots = MAX_IN_FLIGHT_TILES.min(tiles.len());
     let mut free_staging: Vec<wgpu::Buffer> = (0..n_slots)
         .map(|_| create_gpu_buffer("output_dists_staging", output_bytes, use_staging))
@@ -520,8 +517,7 @@ pub async fn get_distances_wgpu(
     let interleave_query_bg = create_interleave_bind_group(&interleave_query_params_gpu, &tilerange_query_raw_gpu, &tilerange_query_gpu);
 
     // The ref side only exists if some tile compares two tile ranges: always query vs ref,
-    // and in self mode only with more than one tile range. pp-sketchlib's DeviceMemory
-    // skips its query arrays in self mode the same way
+    // and in self mode only with more than one tile range
     let ref_side: Option<RefSideBuffers> = tiles.iter().any(|tile| !tile.diagonal).then(|| {
         let params = create_gpu_buffer("interleave_ref_params_gpu", std::mem::size_of::<InterleaveParams>() as u64, use_uniform);
         let raw = create_gpu_buffer("tilerange_ref_raw_gpu", raw_bytes(&tileranges_ref), use_input);
@@ -530,8 +526,8 @@ pub async fn get_distances_wgpu(
         RefSideBuffers { raw, interleaved, params, interleave_bg }
     });
 
-    // One distance pipeline per workgroup size in use. WGSL fixes the workgroup size when
-    // the pipeline is created, as CUDA does at each launch
+    // One distance pipeline per workgroup size in use: WGSL fixes the workgroup size when
+    // the pipeline is created
     let create_dists_pipeline = |workgroup_size: u32| {
         // WebGPU overrides use f64 representation; for bools 0 is false and anything else true
         // This is slightly (I think) better than uniform buffers, that would be the alternative. I've tried to keep equivalence to CUDA's code, unless it could affect seriously performance, to make it easier to mantain.
@@ -623,13 +619,13 @@ pub async fn get_distances_wgpu(
             .min(max_workgroups) as u32
     };
 
-    // The CUDA code's loop over tiles (src/gpu/mod.rs:635-712), without streams: up to
-    // n_slots tiles queued on the GPU, each handed to on_tile once read back. The queue runs
-    // every write, dispatch and copy in submission order, so the GPU buffers are shared
+    // The loop over tiles: up to n_slots tiles queued on the GPU, each handed to on_tile
+    // once read back. The queue runs every write, dispatch and copy in submission order, so
+    // the GPU buffers are shared
     let mut tiles_left = tiles.iter().zip(&tile_workgroup_sizes);
     let mut in_flight = VecDeque::new();
     loop {
-        // Keep the GPU fed, as the CUDA code's `while !host_outputs.is_empty()`
+        // Keep the GPU fed
         while !free_staging.is_empty() {
             let Some((tile, &workgroup_size)) = tiles_left.next() else { break };
             let staging = free_staging.pop().unwrap();
@@ -641,7 +637,7 @@ pub async fn get_distances_wgpu(
                 Some(ref_side.as_ref().context("Off-diagonal tile without ref-side buffers")?)
             };
 
-            // Upload the tile ranges (the CUDA code's h2d()); a diagonal tile has just one
+            // Upload the tile ranges; a diagonal tile has just one
             queue.write_buffer(&tilerange_query_raw_gpu, 0, bytemuck::cast_slice(tilerange_words(query_sketches, &tile.tilerange_query, words_per_sample)));
             queue.write_buffer(&interleave_query_params_gpu, 0, bytemuck::bytes_of(&interleave_params(&tile.tilerange_query, &query_strides)?));
             if let Some(ref_side) = tile_ref_side {
@@ -667,7 +663,7 @@ pub async fn get_distances_wgpu(
             let mut encoder = device.create_command_encoder(&Default::default());
             {
                 let mut pass = encoder.begin_compute_pass(&Default::default());
-                // Reorder on the GPU, as the CUDA code's interleave_sketches
+                // Reorder on the GPU
                 pass.set_pipeline(&interleave_pipeline);
                 pass.set_bind_group(0, &interleave_query_bg, &[]);
                 pass.dispatch_workgroups(interleave_workgroups(&query_strides), 1, 1);
@@ -712,7 +708,7 @@ pub async fn get_distances_wgpu(
             let output_data = staging.get_mapped_range(..tile_bytes)?;
             on_tile(tile, bytemuck::cast_slice(&output_data))?;
         }
-        // Back to the pool only after consumption, as the CUDA code's host outputs
+        // Back to the pool only after consumption
         staging.unmap();
         free_staging.push(staging);
     }
@@ -792,7 +788,7 @@ pub fn gpu_list() -> Vec<String> {
 }
 
 // Workgroups needed for all-vs-all: each query row of n - q - 1 references gets its
-// own workgroups, as in CUDA's getBlockSize()
+// own workgroups
 fn self_dispatch_count(n: u32, workgroup_size: u32) -> u64 {
     (0..n.saturating_sub(1))
         .map(|q| u64::from((n - q - 1).div_ceil(workgroup_size)))
@@ -833,9 +829,9 @@ fn balanced_tileranges(n: usize, max_size: usize) -> Vec<Range<usize>> {
         .collect()
 }
 
-// Tiles in row-major order, as the CUDA code's tile index: in self mode the pairs of tile
-// ranges i <= j (the others mirror them), and query vs ref every pair. Tiles without pairs
-// (a tile range of one sample against itself) are dropped, as CUDA does
+// Tiles in row-major order: in self mode the pairs of tile ranges i <= j (the others
+// mirror them), and query vs ref every pair. Tiles without pairs (a tile range of one
+// sample against itself) are dropped
 fn make_tiles(
     tileranges_query: &[Range<usize>],
     tileranges_ref: &[Range<usize>],
@@ -858,7 +854,7 @@ fn make_tiles(
     tiles
 }
 
-// The words of a tile range as stored, the CUDA code's query_bins and ref_bins
+// The words of a tile range as stored
 fn tilerange_words<'a>(
     sketches: &'a MultiSketch,
     tilerange: &Range<usize>,
@@ -867,7 +863,7 @@ fn tilerange_words<'a>(
     &sketches.get_sketch_all()[tilerange.start * words_per_sample..tilerange.end * words_per_sample]
 }
 
-// Workgroups for one tile: CUDA's getBlockSize() (dist.cu:326-347)
+// Workgroups for one tile
 fn tile_workgroups(tile: &DistTile, workgroup_size: u32) -> anyhow::Result<u64> {
     let n_ref = u32::try_from(tile.tilerange_ref.len())?;
     Ok(if tile.diagonal {
@@ -877,21 +873,18 @@ fn tile_workgroups(tile: &DistTile, workgroup_size: u32) -> anyhow::Result<u64> 
     })
 }
 
-// Workgroup size for one tile, among the allowed ones (ascending). Design notes, as neither
-// CUDA version does quite this:
+// Workgroup size for one tile, among the allowed ones (ascending). Design notes:
 //
-// - Why per tile: as in pp-sketchlib's kernel, each query row of a tile is covered by whole
-//   workgroups, so the end of every row leaves invocations idle: ceil(L / W) * W - L for a
-//   row of L references and workgroups of W. pp-sketchlib's getBlockSize() (dist.cu:335-336)
-//   only trims W for rows shorter than 256, and the CUDA Rust port always uses 256. Here
-//   each tile takes the allowed W with the fewest total invocations, which is the one with
-//   the fewest idle invocations along the ref axis.
+// - Why per tile: each query row of a tile is covered by whole workgroups, so the end of
+//   every row leaves invocations idle: ceil(L / W) * W - L for a row of L references and
+//   workgroups of W. Each tile takes the allowed W with the fewest total invocations, which
+//   is the one with the fewest idle invocations along the ref axis.
 // - Why idle invocations matter: an idle invocation still reaches every workgroupBarrier(),
 //   so it holds its slot on the compute unit until its whole workgroup ends. That slot
 //   can't run useful work from another workgroup, so idle invocations lower occupancy.
 // - Allowed sizes: multiples of the adapter's largest subgroup size, up to the device's
 //   maximum workgroup size. The largest subgroup size is a multiple of whatever size the
-//   driver picks, so no subgroup is ever left partly filled (CUDA's warps of 32).
+//   driver picks, so no subgroup is ever left partly filled.
 // - Why never below MIN_WORKGROUP_SIZE (128): on its own, "fewest idle invocations" picks
 //   tiny workgroups (32 for a diagonal tile of 1,859 samples). But each compute unit also
 //   caps how many workgroups it holds at once, whatever their size, and with small
@@ -905,9 +898,9 @@ fn tile_workgroups(tile: &DistTile, workgroup_size: u32) -> anyhow::Result<u64> 
 // - Ties go to the larger size: fewer workgroups, so fewer copies of the query sketch into
 //   workgroup memory, and fewer barriers.
 // - Sizes that would need more workgroups than one dispatch allows are skipped. The tile
-//   ranges are sized for DEFAULT_WORKGROUP_SIZE (256, CUDA's), so at least one size fits.
+//   ranges are sized for DEFAULT_WORKGROUP_SIZE (256), so at least one size fits.
 // - WGSL fixes the workgroup size when a pipeline is created, so every size in use gets its
-//   own pipeline, whereas CUDA sets it at each launch.
+//   own pipeline.
 // - None of this guarantees full occupancy: registers, and sizes that don't divide the
 //   unit's invocation limit (e.g. 3 x 480 = 1,440 of 1,536 on Ada), can still leave slots
 //   empty.
@@ -934,7 +927,7 @@ fn tile_workgroup_size(
 
 
 
-// The layout of CUDA's flatten_by_samples(), which interleave_sketches.wgsl produces for each tile range on the GPU (as the CUDA code's interleave_sketches kernel).
+// The layout interleave_sketches.wgsl produces for each tile range on the GPU.
 //
 // Originally, the sketches are stored contiguously by sample:
 //
@@ -1003,7 +996,7 @@ fn tilerange_strides(
         "Sketches have {bbits} bits per bin, but the CPU dispatch expects {bin_bits}"
     );
 
-    // Same stride calculation as CUDA's flatten_by_samples(), for one tile range
+    // Strides of one tile range
     let bin_stride = tilerange_size.div_ceil(32) * 32;
     let kmer_stride = bin_stride
         .checked_mul(num_bins)

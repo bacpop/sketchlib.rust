@@ -27,33 +27,31 @@ struct DistanceParams {
 
 // Get your bindings
 @group(0) @binding(0) var<uniform> params: DistanceParams;
-// tilerange_ref's sketches, CUDA's `ref`
+// tilerange_ref's sketches
 @group(0) @binding(1) var<storage, read> ref_sketches: array<vec2<u32>>;
 // This storage buffer can be read from and written to
 @group(0) @binding(2) var<storage, read_write> output_dists: array<f32>;
-// k-mer lengths, CUDA's `const int *kmers`
+// k-mer lengths
 @group(0) @binding(3) var<storage, read> kmers: array<u32>;
 // Completeness of each ref sample, then (query vs ref) of each query sample (only read when
 // USE_COMPLETENESS)
 @group(0) @binding(4) var<storage, read> completeness: array<f32>;
-// tilerange_query's sketches, CUDA's `query` (the same buffer as ref_sketches in a diagonal tile)
+// tilerange_query's sketches (the same buffer as ref_sketches in a diagonal tile)
 @group(0) @binding(5) var<storage, read> query_sketches: array<vec2<u32>>;
 
 // Tells wgpu that this function is a valid compute pipeline entry_point
 override WORKGROUP_SIZE: u32 = 256;
-// Words of the query sketch held in workgroup memory (1 when it doesn't fit): CUDA's
-// shared memory size at launch
+// Words of the query sketch held in workgroup memory (1 when it doesn't fit)
 override SHARED_WORDS: u32 = 1u;
-// Invocations that copy the query into workgroup memory: CUDA's warp_size
+// Invocations that copy the query into workgroup memory
 override QUERY_LOADERS: u32 = 32u;
-// Not in CUDA: CPU-only features
 override ANI: bool = false;
-// kNN ranks ANI by 1 - ANI, as the CPU code (the CUDA code's inverse_ani)
+// kNN ranks ANI by 1 - ANI, as the CPU code
 override INVERSE_ANI: bool = false;
 override USE_COMPLETENESS: bool = false;
 override COMPLETENESS_CUTOFF: f32 = 0.64;
 
-// CUDA's extern __shared__ uint64_t query_shared[]
+// The query sketch, shared by the workgroup
 var<workgroup> query_shared: array<vec2<u32>, SHARED_WORDS>;
 
 
@@ -78,7 +76,7 @@ fn main(
     @builtin(workgroup_id) workgroup_id: vec3<u32>,
     @builtin(local_invocation_id) local_invocation_id: vec3<u32>,
 ) {
-    // Indices within this tile, as CUDA's calculate_dists (dist.cu:175-200)
+    // Indices within this tile
     var query_idx: u32 = 0u;
     var ref_idx: u32 = 0u;
     var dist_idx: u32 = 0u;
@@ -121,15 +119,15 @@ fn main(
     let valid = ref_idx < params.ref_n;
 
     // Entries of the flatten vectors where we have the data. Each binding already starts at
-    // the selected k-mer of its tile range, as CUDA's `ref + k * kmer_stride`
+    // the selected k-mer of its tile range
     var ref_start = ref_idx * params.ref_strides.sample_stride;
     var query_start = query_idx * params.query_strides.sample_stride;
     let query_words = params.query_strides.sketchsize64 * params.query_strides.bbits;
 
-    // Loop over k-mer lengths, as CUDA's calculate_dists. Jaccard runs a single k-mer
+    // Loop over k-mer lengths. Jaccard runs a single k-mer
     var dist: f32 = 0.0;
     for (var kmer_idx = 0u; kmer_idx < params.kmer_n; kmer_idx++) {
-        // Nobody may still be reading the previous k-mer's query (CUDA's block.sync())
+        // Nobody may still be reading the previous k-mer's query
         workgroupBarrier();
         // Copy the query sketch into workgroup memory with QUERY_LOADERS invocations
         if (params.use_shared != 0u && local_invocation_id.x < QUERY_LOADERS) {
@@ -138,7 +136,7 @@ fn main(
                     query_sketches[query_start + w * params.query_strides.bin_stride];
             }
         }
-        // CUDA's barrier.arrive_and_wait()
+        // The whole query is copied before anyone reads it
         workgroupBarrier();
 
         if (valid) {
@@ -161,8 +159,8 @@ fn main(
     }
 }
 
-// A query word, from workgroup memory or from the storage buffer. CUDA switches
-// query_ptr between the two; WGSL can't point at either, so branch on the flag
+// A query word, from workgroup memory or from the storage buffer: WGSL can't point at
+// either, so branch on the flag
 fn query_word(query_start: u32, bin_index: u32) -> vec2<u32> {
     if (params.use_shared != 0u) {
         return query_shared[bin_index];
@@ -170,7 +168,7 @@ fn query_word(query_start: u32, bin_index: u32) -> vec2<u32> {
     return query_sketches[query_start + bin_index * params.query_strides.bin_stride];
 }
 
-// Number of matching bins (CUDA's jaccard_dist() up to the popcount)
+// Number of matching bins
 fn count_samebits(ref_start: u32, query_start: u32) -> u32 {
     var samebits = 0u;
 

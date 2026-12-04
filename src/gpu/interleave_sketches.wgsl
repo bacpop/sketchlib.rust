@@ -1,6 +1,5 @@
-// Host [sample][k-mer][bin] -> device [k-mer][bin][sample], for one tile range, as the
-// CUDA code's interleave_sketches(). Samples are padded with zeros up to bin_stride (a
-// multiple of 32, as pp-sketchlib's warpPad())
+// Host [sample][k-mer][bin] -> device [k-mer][bin][sample], for one tile range. Samples
+// are padded with zeros up to bin_stride (a multiple of 32)
 struct InterleaveParams {
     n_samples: u32,   // samples in this tile range
     n_kmers: u32,
@@ -21,7 +20,7 @@ fn main(
 ) {
     let total = params.n_kmers * params.n_bins * params.bin_stride;
     let sample_stride_in = params.n_bins * params.n_kmers;
-    // Grid-stride loop (as pp-sketchlib's dist.cu:141-142), so one dispatch covers any size
+    // Grid-stride loop, so one dispatch covers any size
     for (var idx = global_invocation_id.x; idx < total; idx += num_workgroups.x * WORKGROUP_SIZE) {
         // In the output, k-mer outer index, then bin, then sample
         let sample_idx = idx % params.bin_stride;
