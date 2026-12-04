@@ -17,6 +17,10 @@ pub const DEFAULT_MINQUAL: u8 = 20;
 pub const DEFAULT_SKETCHSIZE: u64 = 1000;
 /// Default nearest neighbours
 pub const DEFAULT_KNN: usize = 50;
+/// Maximum sketches per GPU distance block
+pub const DEFAULT_MAX_SKETCH_BATCH: usize = 10_000;
+/// Maximum GPU distance tiles in flight by default
+pub const DEFAULT_MAX_IN_FLIGHT_TILES: usize = 4;
 
 /// Query types supported by bitvec operations
 #[derive(Clone, Debug, PartialEq, PartialOrd, ValueEnum, Default)]
@@ -86,13 +90,13 @@ pub fn check_and_set_threads(threads: usize) {
 }
 
 /// Sets the global rayon thread pool size for operations that spawn an internal
-/// writer thread (sketching, and appending to an existing sketch database).
+/// writer thread (including sketching, appending, and streaming dense distances).
 ///
 /// Reserves one extra thread for the writer so that `threads` workers remain
 /// available for compute; equivalent to `check_and_set_threads(threads + 1)`.
 /// Callers embedding this crate as a library (rather than via the CLI) should call
-/// this before sketching/appending, and plain [`check_and_set_threads`] before
-/// distance/query/delete operations that don't spawn a writer.
+/// this before operations with a writer, and plain [`check_and_set_threads`]
+/// before operations such as kNN distances that don't reserve a writer worker.
 pub fn set_threads_with_writer(threads: usize) {
     check_and_set_threads(threads + 1);
 }
@@ -235,6 +239,18 @@ pub enum Commands {
         /// minimum completeness for a sample to be corrected but the completeness correction
         #[arg(long, default_value_t = 0.64)]
         completeness_cutoff: f64,
+
+        /// CUDA devices for GPU self-distances (comma separated or repeated). CPU if omitted
+        #[arg(long, value_delimiter = ',', action = clap::ArgAction::Append)]
+        gpu: Vec<usize>,
+
+        /// Maximum sketches per block for dense or kNN GPU self-distances
+        #[arg(long, default_value_t = DEFAULT_MAX_SKETCH_BATCH, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
+        max_sketch_batch: usize,
+
+        /// Maximum tiles per GPU in execution or CPU consumption (multi-GPU limits may be reduced to fit memory)
+        #[arg(long, default_value_t = DEFAULT_MAX_IN_FLIGHT_TILES, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
+        max_in_flight_tiles: usize,
     },
 
     /// Building and querying with inverted indices (.ski)
