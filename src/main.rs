@@ -1,12 +1,9 @@
-#[cfg(not(target_arch = "wasm32"))]
-use anyhow::Error;
-
-#[cfg(not(target_arch = "wasm32"))]
-fn main() -> Result<(), Error> {
+#[cfg(not(target_family = "wasm"))]
+fn main() -> Result<(), anyhow::Error> {
     sketchlib::main()
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(target_family = "wasm")]
 fn main() {
-    sketchlib::main()
+    panic!("You've compiled sketchlib.rust for WebAssembly support, you cannot use it as a normal binary anymore!");
 }
