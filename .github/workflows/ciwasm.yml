@@ -39,6 +39,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: cargo build --locked
+      - run: cargo build
       - run: wasm-pack build --target web --release --out-dir target/wasm-test/pkg --out-name index
       - run: node tests/wasm/sketchlib.mjs --package target/wasm-test/pkg --sketchlib target/debug/sketchlib

@@ -4,7 +4,7 @@
 // same queries through SketchlibData, as sparrowhawk's Taxonomic ID tab calls it, and must rank the
 // matches as the native counts do. Only Node built-ins are used:
 //
-//   cargo build --locked
+//   cargo build
 //   wasm-pack build --target web --release --out-dir target/wasm-test/pkg --out-name index
 //   node tests/wasm/sketchlib.mjs --package target/wasm-test/pkg --sketchlib target/debug/sketchlib
 import assert from "node:assert/strict";
