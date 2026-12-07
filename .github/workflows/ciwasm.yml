@@ -23,3 +23,22 @@ jobs:
       - run: rustup target add wasm32-unknown-unknown
       - run: cargo build --verbose --target wasm32-unknown-unknown
 #      - run: cargo test --verbose
+
+  node_check:
+    name: Wasm package in Node
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      # Pinned, as in sparrowhawk: unpinned, this action falls back to wasm-pack 0.9.1
+      - uses: jetli/wasm-pack-action@v0.4.0
+        with:
+          version: v0.15.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: cargo build --locked
+      - run: wasm-pack build --target web --release --out-dir target/wasm-test/pkg --out-name index
+      - run: node tests/wasm/sketchlib.mjs --package target/wasm-test/pkg --sketchlib target/debug/sketchlib
