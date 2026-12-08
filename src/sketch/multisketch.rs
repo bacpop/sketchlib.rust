@@ -4,7 +4,7 @@ use anyhow::{bail, Error, Result};
 use core::panic;
 use std::fmt;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Cursor};
+use std::io::{BufReader, BufWriter, Read};
 use std::mem;
 
 use hashbrown::{HashMap, HashSet};
@@ -148,8 +148,13 @@ impl MultiSketch {
     pub fn load_metadata(file_prefix: &str) -> Result<Self, Error> {
         let filename = format!("{file_prefix}.skm");
         log::info!("Loading sketch metadata from {filename}");
-        let skm_file = BufReader::new(File::open(&filename)?);
-        let decompress_reader = snap::read::FrameDecoder::new(skm_file);
+        Self::load_metadata_from_reader(BufReader::new(File::open(&filename)?), &filename)
+    }
+
+    /// Loads the metadata (.skm) from any reader, such as an open file or the file's bytes
+    /// (`&[u8]` is a reader). `source` names it in the legacy-format warning.
+    pub fn load_metadata_from_reader(skm: impl Read, source: &str) -> Result<Self, Error> {
+        let decompress_reader = snap::read::FrameDecoder::new(skm);
         let mut skm_obj: Self = ciborium::de::from_reader(decompress_reader)?;
 
         if skm_obj.is_legacy_format() {
@@ -159,7 +164,7 @@ impl MultiSketch {
                 &skm_obj.sketch_version
             };
             log::warn!(
-                "Sketch file {filename} was created with sketchlib v{found_version}, older than v{}.{}.{} — legacy mode in use, resketching advised.",
+                "Sketch file {source} was created with sketchlib v{found_version}, older than v{}.{}.{} — legacy mode in use, resketching advised.",
                 MIN_SKETCH_VERSION.0,
                 MIN_SKETCH_VERSION.1,
                 MIN_SKETCH_VERSION.2
@@ -182,21 +187,9 @@ impl MultiSketch {
         Ok(multisketch)
     }
 
-    /// Loads metadata from an already materialised `.skm` file.
-    pub fn load_metadata_bytes(bytes: &[u8]) -> Result<Self, Error> {
-        let skm_file = BufReader::new(Cursor::new(bytes));
-        let decompress_reader = snap::read::FrameDecoder::new(skm_file);
-        let mut skm_obj: Self = ciborium::de::from_reader(decompress_reader)?;
-        if skm_obj.sketchsize64 == 0 {
-            skm_obj.sketchsize64 = skm_obj.sketch_size;
-            skm_obj.sketch_size *= 64;
-        }
-        Ok(skm_obj)
-    }
-
     /// Loads a paired `.skm`/`.skd` database from bytes.
     pub fn load_bytes(metadata: &[u8], data: &[u8]) -> Result<Self, Error> {
-        let mut sketches = Self::load_metadata_bytes(metadata)?;
+        let mut sketches = Self::load_metadata_from_reader(metadata, "(.skm bytes)")?;
         sketches.read_sketch_data_bytes(data)?;
         Ok(sketches)
     }
