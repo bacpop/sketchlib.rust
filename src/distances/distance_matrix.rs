@@ -498,3 +498,22 @@ impl fmt::Display for SparseDistanceMatrix<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{calc_col_idx_diag, calc_row_idx_diag};
+
+    #[test]
+    fn diagonal_tile_indices_match_row_major_order() {
+        for n in 1..=64 {
+            let expected_tiles = (0..n).flat_map(|row| (row..n).map(move |col| (row, col)));
+            for (k, (expected_row, expected_col)) in expected_tiles.enumerate() {
+                let row = calc_row_idx_diag(k, n);
+                assert_eq!(row, expected_row, "row for tile {k} in a {n}×{n} matrix");
+
+                let col = calc_col_idx_diag(k, row, n);
+                assert_eq!(col, expected_col, "column for tile {k} in a {n}×{n} matrix");
+            }
+        }
+    }
+}
