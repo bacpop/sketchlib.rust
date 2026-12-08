@@ -234,4 +234,84 @@ mod tests {
             assert_eq!(*name, combined.sketch_name(idx));
         }
     }
+
+    #[test]
+    /// The browser loads databases from bytes (`MultiSketch::load_bytes`, which mandrake's wasm
+    /// build uses) with a decoder of its own: it must give the same database as loading the
+    /// files, for a current database and for a v0.1.3 one, which predates `sketchsize64`.
+    fn load_bytes_matches_load_from_files() {
+        use sketchlib::sketch::multisketch::MultiSketch;
+        let sandbox = TestSetup::setup();
+
+        Command::new(cmd::cargo_bin!("sketchlib"))
+            .current_dir(sandbox.get_wd())
+            .arg("sketch")
+            .arg("-o")
+            .arg("bytes_db")
+            .args(["-k", "21"])
+            .arg(sandbox.file_string("R6.fa.gz", TestDir::Input))
+            .arg(sandbox.file_string("TIGR4.fa.gz", TestDir::Input))
+            .assert()
+            .success();
+
+        for prefix in [
+            sandbox.file_string("bytes_db", TestDir::Output),
+            sandbox.file_string("legacy_db", TestDir::Input),
+        ] {
+            let from_files = MultiSketch::load(&prefix).expect("failed to load the files");
+            let metadata = std::fs::read(format!("{prefix}.skm")).unwrap();
+            let data = std::fs::read(format!("{prefix}.skd")).unwrap();
+            let from_bytes =
+                MultiSketch::load_bytes(&metadata, &data).expect("failed to load the bytes");
+            assert_eq!(
+                from_bytes, from_files,
+                "{prefix}: load_bytes differs from load"
+            );
+            // Neither is compared by PartialEq; the legacy flag picks the Jaccard bin width
+            assert_eq!(
+                from_bytes.sketchsize64, from_files.sketchsize64,
+                "{prefix}: sketchsize64"
+            );
+            assert_eq!(
+                from_bytes.is_legacy_format(),
+                from_files.is_legacy_format(),
+                "{prefix}: legacy format"
+            );
+        }
+    }
+
+    #[test]
+    /// In the browser, users pick the .skm and .skd themselves: a wrong or damaged pair must be
+    /// an error, never a panic or a database with the wrong number of bins. (Loading the files
+    /// natively reads whatever bins the .skd has.)
+    fn load_bytes_rejects_mismatched_files() {
+        use sketchlib::sketch::multisketch::MultiSketch;
+        let sandbox = TestSetup::setup();
+        let read = |name: &str| std::fs::read(sandbox.file_string(name, TestDir::Input)).unwrap();
+        // One sample each: 1024 bins (256 words) and 2048 bins (512 words)
+        let (metadata, data) = (read("sketches1.skm"), read("sketches1.skd"));
+        let other_data = read("sketches2.skd");
+        let error = |metadata: &[u8], data: &[u8]| match MultiSketch::load_bytes(metadata, data) {
+            Ok(_) => panic!("loaded a wrong .skm/.skd pair"),
+            Err(error) => error.to_string(),
+        };
+
+        assert!(MultiSketch::load_bytes(&metadata, &data).is_ok());
+        // Another database's .skd
+        assert_eq!(
+            error(&metadata, &other_data),
+            "sketch data contains 512 bins but metadata requires 256"
+        );
+        // Truncated uploads: a whole bin missing, and part of one
+        assert_eq!(
+            error(&metadata, &data[..data.len() - 8]),
+            "sketch data contains 255 bins but metadata requires 256"
+        );
+        assert_eq!(
+            error(&metadata, &data[..data.len() - 3]),
+            "sketch data length is not a multiple of eight bytes"
+        );
+        // The two files swapped
+        assert!(MultiSketch::load_bytes(&data, &metadata).is_err());
+    }
 }

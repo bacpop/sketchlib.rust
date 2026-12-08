@@ -2,14 +2,27 @@ on: push
 name: Clippy check
 jobs:
   clippy_check:
+    name: Clippy (${{ matrix.target }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: native
+            check: clippy
+            args: --features wgpu
+          - target: wasm32
+            check: clippy (wasm32)
+            args: --target wasm32-unknown-unknown
     steps:
       - uses: actions/checkout@v1
       - uses: dtolnay/rust-toolchain@master
         with:
             toolchain: nightly
             components: clippy
+            targets: wasm32-unknown-unknown
       - uses: actions-rs/clippy-check@v1
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          args: --features wgpu
+          name: ${{ matrix.check }}
+          args: ${{ matrix.args }}

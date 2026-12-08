@@ -1,14 +1,5 @@
 //! Functions to support `ntHash` generation over sequences
 
-#[cfg(target_arch = "wasm32")]
-use crate::fastx_wasm::{open_fasta, open_fastq};
-#[cfg(target_arch = "wasm32")]
-use seq_io::fasta::Record as FastaRecord;
-#[cfg(target_arch = "wasm32")]
-use seq_io::fastq::Record as FastqRecord;
-#[cfg(target_arch = "wasm32")]
-use wasm_bindgen_file_reader::WebSysFile;
-
 use std::cmp::Ordering;
 
 use super::*;
@@ -94,7 +85,6 @@ impl RollHash for NtHashIterator {
 }
 
 impl NtHashIterator {
-    #[cfg(not(target_arch = "wasm32"))]
     /// Creates a new ntHash iterator, by loading DNA sequences into memory
     pub fn new<I: Iterator<Item = (Vec<u8>, Option<Vec<u8>>)>>(
         files: &mut [I],
@@ -140,64 +130,6 @@ impl NtHashIterator {
         Ok(vec![hash_it])
     }
 
-    #[cfg(target_arch = "wasm32")]
-    /// Creates a new ntHash iterator, by loading DNA sequences into memory. WASM version.
-    pub fn new(
-        files: (&web_sys::File, Option<&web_sys::File>),
-        k: usize,
-        rc: bool,
-        min_qual: u8,
-    ) -> Vec<Self> {
-        // Check if we're working with reads, and initalise the filter if so
-
-        let file_name = files.0.name();
-        let mut file_type = file_name
-            .split('.')
-            .nth(file_name.split('.').count() - 1)
-            .unwrap();
-        if file_type == "gz" {
-            file_type = file_name
-                .split('.')
-                .nth(file_name.split('.').count() - 2)
-                .unwrap();
-        }
-
-        let is_reads: bool;
-        if ["fasta", "fa"].contains(&file_type) {
-            is_reads = false;
-        } else if ["fastq", "fq"].contains(&file_type) {
-            is_reads = true;
-        } else {
-            panic!("Unsupported file type.")
-        }
-
-        let mut hash_it = Self {
-            k: 0,
-            rc,
-            fh: 0,
-            rh: None,
-            index: 0,
-            front_unpacked: [0; 4],
-            back_unpacked: [0; 4],
-            seq: Vec::new(),
-            offsets: Vec::new(),
-            offset_idx: 0,
-            acgt: [0, 0, 0, 0],
-            non_acgt: 0,
-            reads: is_reads,
-        };
-
-        // Read sequence into memory (as we go through multiple times)
-        log::debug!("Preprocessing sequence");
-        hash_it.add_dna_seq(files.0, min_qual);
-        if let Some(fileobj) = files.1 {
-            hash_it.add_dna_seq(fileobj, min_qual);
-        }
-        hash_it.set_k(k);
-        vec![hash_it]
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
     fn add_dna_seq<I: Iterator<Item = (Vec<u8>, Option<Vec<u8>>)>>(
         records: &mut I,
         min_qual: u8,
@@ -215,7 +147,12 @@ impl NtHashIterator {
             let bases_iter = record.0.into_iter();
             let qual = record.1;
             for (base_idx, base) in bases_iter.enumerate() {
-                if valid_base(base) && qual.as_ref().is_none_or(|q| q[base_idx] >= min_qual) {
+                // Qualities are Phred+33 ASCII.
+                if valid_base(base)
+                    && qual
+                        .as_ref()
+                        .is_none_or(|q| q[base_idx].saturating_sub(33) >= min_qual)
+                {
                     let encoded_base = encode_base(base);
                     acgt[encoded_base as usize] += 1;
                     b |= encoded_base;
@@ -240,77 +177,6 @@ impl NtHashIterator {
             // Left-align the partial byte so bases are at the MSB positions,
             // matching the layout of full bytes and the unpack_byte function.
             seq.push(b << ((3 - i) * 2));
-        }
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    fn add_dna_seq(&mut self, file: &web_sys::File, min_qual: u8) {
-        let file_name = file.name();
-        let mut file_type = file_name
-            .split('.')
-            .nth(file_name.split('.').count() - 1)
-            .unwrap();
-        if file_type == "gz" {
-            file_type = file_name
-                .split('.')
-                .nth(file_name.split('.').count() - 2)
-                .unwrap();
-        }
-
-        let is_reads: bool;
-        if ["fasta", "fa"].contains(&file_type) {
-            is_reads = false;
-        } else if ["fastq", "fq"].contains(&file_type) {
-            is_reads = true;
-        } else {
-            panic!("Unsupported file type.")
-        }
-
-        let mut filetoparse = WebSysFile::new(file.clone());
-        let mut b = 0;
-        let mut i = 0;
-        if !is_reads {
-            let mut reader = open_fasta(&mut filetoparse);
-            while let Some(seqrec) = reader.next() {
-                for base in seqrec.expect("Invalid FASTA record").seq().iter() {
-                    self.pack_dna_base(*base, true, &mut b, &mut i);
-                }
-                self.offsets.push(self.seq.len() * 4 + i);
-            }
-        } else {
-            let mut reader = open_fastq(&mut filetoparse);
-            while let Some(seqrec) = reader.next() {
-                let rec = seqrec.expect("Invalid FASTQ record");
-                for (base, qual) in rec.seq().iter().zip(rec.qual()) {
-                    self.pack_dna_base(*base, *qual >= min_qual, &mut b, &mut i);
-                }
-                self.offsets.push(self.seq.len() * 4 + i);
-            }
-        }
-
-        if i != 0 {
-            self.seq.push(b << ((3 - i) * 2));
-        }
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    fn pack_dna_base(&mut self, base: u8, quality_ok: bool, b: &mut u8, i: &mut usize) {
-        if quality_ok && valid_base(base) {
-            let encoded_base = encode_base(base);
-            self.acgt[encoded_base as usize] += 1;
-            *b |= encoded_base;
-            *i += 1;
-
-            if *i > 3 {
-                *i = 0;
-                self.seq.push(*b);
-                *b = 0;
-            } else {
-                *b <<= 2;
-            }
-        } else {
-            self.non_acgt += 1;
-            self.offsets.push(self.seq.len() * 4 + *i);
         }
     }
 
@@ -720,5 +586,18 @@ mod tests {
         let expected = ref_hashes(seq, k, true);
         let actual: Vec<u64> = NtHashIterator::from_seq(seq, k, true).collect();
         assert_eq!(actual, expected, "k={k} RC hashes differ");
+    }
+
+    #[test]
+    fn min_qual_is_a_phred_score() {
+        // Phred+33: '5' is quality 20, '4' is 19.
+        let record = (b"ACGTACGT".to_vec(), Some(b"55554555".to_vec()));
+        let hash_it =
+            NtHashIterator::new(&mut [std::iter::once(record)], 3, true, 20, true).unwrap();
+        assert_eq!(
+            hash_it[0].sketch_data().2,
+            1,
+            "only the base of quality 19 is left out"
+        );
     }
 }

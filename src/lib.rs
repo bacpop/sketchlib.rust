@@ -150,86 +150,57 @@
 #![warn(missing_docs)]
 #![allow(clippy::too_many_arguments)]
 
-#[cfg(not(target_arch = "wasm32"))]
-use std::io::Write;
-#[cfg(not(target_arch = "wasm32"))]
-use std::time::Instant;
-
 #[macro_use]
 extern crate arrayref;
 extern crate num_cpus;
-use anyhow::{bail, Error};
-use crate::distances::distance_matrix::DistType;
+use anyhow::Error;
 
 pub mod cli;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::cli::*;
-#[cfg(target_arch = "wasm32")]
-use crate::cli::{InvertedQueryType, DEFAULT_MINCOUNT, DEFAULT_MINQUAL};
-
-#[cfg(not(target_arch = "wasm32"))]
-use crate::hashing::HashType;
-
-#[cfg(not(target_arch = "wasm32"))]
-use hashbrown::{HashMap, HashSet};
-
-pub mod sketch;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::sketch::multisketch::MultiSketch;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::sketch::sketch_datafile::SketchArrayReader;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::sketch::{num_bins, sketch_files};
-
-pub mod inverted;
-use crate::inverted::Inverted;
-
 pub mod distances;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::distances::*;
-
-pub mod io;
-
-#[cfg(not(target_arch = "wasm32"))]
-use crate::io::{
-    get_input_list, parse_kmers, parse_metadata_info, read_completeness_file, read_subset_names,
-    reorder_input_files, set_ostream,
-};
-
-pub mod hashing;
-
-pub mod utils;
-use crate::utils::get_progress_bar;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::utils::strip_sketch_extension;
-pub use utils::save_sketch_data;
-
-#[cfg(target_arch = "wasm32")]
-pub mod fastx_wasm;
-
 #[cfg(feature = "wgpu")]
 pub mod gpu;
+pub mod hashing;
+pub mod inverted;
+pub mod io;
+pub mod sketch;
+pub mod utils;
+#[cfg(any(target_family = "wasm", test))]
+pub mod wasm;
 
-#[cfg(not(target_arch = "wasm32"))]
-use std::fs::{File, OpenOptions};
-#[cfg(not(target_arch = "wasm32"))]
-use std::io::copy;
+use crate::utils::get_progress_bar;
+pub use utils::save_sketch_data;
+#[cfg(target_family = "wasm")]
+pub use wasm::{init_panic_hook, SketchlibData};
 
-#[cfg(not(target_arch = "wasm32"))]
-use std::io::BufRead;
-#[cfg(not(target_arch = "wasm32"))]
-use std::path::Path;
+// Used only by the command-line driver, `main`, below.
+#[cfg(not(target_family = "wasm"))]
+use {
+    crate::cli::*,
+    crate::distances::distance_matrix::DistType,
+    crate::distances::*,
+    crate::hashing::HashType,
+    crate::inverted::Inverted,
+    crate::io::{
+        get_input_list, parse_kmers, parse_metadata_info, read_completeness_file,
+        read_subset_names, reorder_input_files, set_ostream,
+    },
+    crate::sketch::multisketch::MultiSketch,
+    crate::sketch::sketch_datafile::SketchArrayReader,
+    crate::sketch::{num_bins, sketch_files},
+    crate::utils::strip_sketch_extension,
+    anyhow::bail,
+    hashbrown::{HashMap, HashSet},
+    std::fs::{File, OpenOptions},
+    std::io::{copy, BufRead, Write},
+    std::path::Path,
+    std::time::Instant,
+};
 
 /// Default k-mer size for (genome) sketching
 pub const DEFAULT_KMER: usize = 21;
 
-#[cfg(target_arch = "wasm32")]
-use wasm_bindgen::prelude::*;
-#[cfg(target_arch = "wasm32")]
-extern crate console_error_panic_hook;
-
 #[doc(hidden)]
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 pub fn main() -> Result<(), Error> {
     let args = cli_args();
     if args.quiet {
@@ -990,157 +961,4 @@ pub fn main() -> Result<(), Error> {
         );
     }
     result
-}
-
-// WASM implementation
-#[cfg(target_arch = "wasm32")]
-#[doc(hidden)]
-pub fn main() {
-    panic!("You've compiled sketchlib.rust for WebAssembly support, you cannot use it as a normal binary anymore!");
-}
-
-#[cfg(target_arch = "wasm32")]
-#[wasm_bindgen]
-extern "C" {
-    #[wasm_bindgen(js_namespace = console)]
-    fn log(s: &str);
-}
-
-#[cfg(target_arch = "wasm32")]
-#[wasm_bindgen]
-/// Function that allows to propagate panic error messages when compiling to wasm, see https://github.com/rustwasm/console_error_panic_hook
-pub fn init_panic_hook() {
-    console_error_panic_hook::set_once();
-}
-
-#[cfg(target_arch = "wasm32")]
-/// Logging wrapper function for the WebAssembly version
-pub fn logw(text: &str, typ: Option<&str>) {
-    if let Some(thetyp) = typ {
-        log((String::from("sketchlib.rust::") + thetyp + "::" + text).as_str());
-    } else {
-        log(text);
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-#[wasm_bindgen]
-/// Struct to interact with JS when working with WebAssembly
-pub struct SketchlibData {
-    out_probs: Vec<(f64, usize)>,
-    index: Inverted,
-}
-
-#[cfg(target_arch = "wasm32")]
-#[wasm_bindgen]
-impl SketchlibData {
-    /// Constructor of the SketchlibData struct
-    pub fn new(skifile: web_sys::File) -> Self {
-        let inverted_index =
-            Inverted::load(&skifile, None, false).expect("Failed loading Sketchlib index");
-
-        logw(
-            format!("Read inverted index:\n{inverted_index:?}").as_str(),
-            Some("info"),
-        );
-
-        Self {
-            out_probs: Vec::new(),
-            index: inverted_index,
-        }
-    }
-
-    /// Query some files against an inverted index
-    pub fn query(&mut self, file1: web_sys::File, file2: Option<web_sys::File>) {
-        // TEMPORAL BEGIN
-        let min_count = &DEFAULT_MINCOUNT;
-        let min_qual = &DEFAULT_MINQUAL;
-        let query_type = &InvertedQueryType::MatchCount;
-        // TEMPORAL END
-
-        // Get input files
-        let (queries, _query_names) =
-            self.index
-                .sketch_queries((&file1, file2.as_ref()), *min_count, *min_qual, false);
-
-        logw(
-            format!("Running query in mode: {query_type}").as_str(),
-            Some("info"),
-        );
-
-        // Query loop (parallelised)
-        let dist = match query_type {
-            InvertedQueryType::MatchCount => self
-                .index
-                .query_against_inverted_index(queries[0].as_slice()),
-            InvertedQueryType::AllBins => self.index.all_shared_bins(queries[0].as_slice()),
-            InvertedQueryType::AnyBins => self.index.any_shared_bins(queries[0].as_slice()),
-        };
-
-        let mut outvec: Vec<(f64, usize)> = Vec::with_capacity(dist.len());
-
-        for (i, d) in dist.iter().enumerate() {
-            outvec.push((
-                (*d as f64) / ((2 * self.index.sketch_size()) as f64 - *d as f64),
-                i,
-            ));
-        }
-
-        outvec.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("NaN obtained!"));
-        outvec.reverse();
-
-        self.out_probs = outvec;
-    }
-
-    /// Mapping function.
-    pub fn get_probs(&self, nouts: usize) -> String {
-        if self.out_probs.is_empty() {
-            panic!("No probabilities calculated!");
-        }
-
-        let mut results = json::JsonValue::new_array();
-
-        logw(
-            format!("Probabilities: {:?}", self.out_probs).as_str(),
-            Some("info"),
-        );
-
-        results["probs"] = json::JsonValue::Array(
-            self.out_probs
-                .iter()
-                .take(nouts)
-                .map(|x| json::JsonValue::Number(x.0.into()))
-                .collect(),
-        );
-        results["names"] = json::JsonValue::Array(
-            self.out_probs
-                .iter()
-                .take(nouts)
-                .map(|x| {
-                    if let Some(labelsvec) = self.index.get_sample_labels() {
-                        json::JsonValue::String(labelsvec[x.1].clone())
-                    } else {
-                        json::JsonValue::String("".to_string())
-                    }
-                })
-                .collect(),
-        );
-        results["metadata"] = json::JsonValue::Array(
-            self.out_probs
-                .iter()
-                .take(nouts)
-                .map(|x| {
-                    if let Some(metadatavec) = self.index.get_metadata() {
-                        json::JsonValue::String(metadatavec[x.1].clone())
-                    } else {
-                        json::JsonValue::String("".to_string())
-                    }
-                })
-                .collect(),
-        );
-
-        logw(results.dump().as_str(), Some("debug"));
-
-        results.dump()
-    }
 }
