@@ -147,7 +147,12 @@ impl NtHashIterator {
             let bases_iter = record.0.into_iter();
             let qual = record.1;
             for (base_idx, base) in bases_iter.enumerate() {
-                if valid_base(base) && qual.as_ref().is_none_or(|q| q[base_idx] >= min_qual) {
+                // Qualities are Phred+33 ASCII.
+                if valid_base(base)
+                    && qual
+                        .as_ref()
+                        .is_none_or(|q| q[base_idx].saturating_sub(33) >= min_qual)
+                {
                     let encoded_base = encode_base(base);
                     acgt[encoded_base as usize] += 1;
                     b |= encoded_base;
@@ -581,5 +586,18 @@ mod tests {
         let expected = ref_hashes(seq, k, true);
         let actual: Vec<u64> = NtHashIterator::from_seq(seq, k, true).collect();
         assert_eq!(actual, expected, "k={k} RC hashes differ");
+    }
+
+    #[test]
+    fn min_qual_is_a_phred_score() {
+        // Phred+33: '5' is quality 20, '4' is 19.
+        let record = (b"ACGTACGT".to_vec(), Some(b"55554555".to_vec()));
+        let hash_it =
+            NtHashIterator::new(&mut [std::iter::once(record)], 3, true, 20, true).unwrap();
+        assert_eq!(
+            hash_it[0].sketch_data().2,
+            1,
+            "only the base of quality 19 is left out"
+        );
     }
 }

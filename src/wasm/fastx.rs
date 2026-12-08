@@ -73,8 +73,9 @@ impl Iterator for FastxRecords {
 }
 
 /// The records of a sample's one or two files for `NtHashIterator::new`, and whether they are reads
-/// (decided by the first file). Reads keep every `round(1 / proportion_reads)`-th record of each file,
-/// starting with the first; a record that does not parse panics with its file's name.
+/// (decided by the first file). Reads keep a `proportion_reads` of each file's records, spread evenly
+/// and starting with the first (see `RecordSampler`); a record that does not parse panics with its
+/// file's name.
 pub(crate) fn sample_records(
     files: (&web_sys::File, Option<&web_sys::File>),
     proportion_reads: Option<f64>,
@@ -90,19 +91,21 @@ pub(crate) fn sample_records(
         })
         .collect();
     let reads = opened[0].1.is_fastq();
-    let step = if reads {
-        proportion_reads
-            .filter(|&p| p < 1.0)
-            .map_or(1, |p| ((1.0 / p).round() as usize).max(1))
-    } else {
-        1
-    };
+    let proportion = proportion_reads.filter(|&p| reads && p < 1.0);
+    assert!(
+        proportion.is_none_or(|p| p > 0.0),
+        "The proportion of reads must be above 0"
+    );
+    // Scaled once for the sample; each file's records are numbered from 0.
+    let sampler = proportion.map(super::RecordSampler::new);
     let records = opened
         .into_iter()
         .map(|(name, records)| {
             records
                 .map(move |record| record.unwrap_or_else(|error| panic!("{name}: {error}")))
-                .step_by(step)
+                .enumerate()
+                .filter(move |&(index, _)| sampler.is_none_or(|sampler| sampler.keeps(index)))
+                .map(|(_, record)| record)
         })
         .collect();
     (records, reads)
