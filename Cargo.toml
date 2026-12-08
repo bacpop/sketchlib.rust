@@ -71,19 +71,23 @@ num_cpus = "1.0"
 
 cuda-device = {
     git = "https://github.com/NVlabs/cuda-oxide.git",
-    optional = true
+    rev = "4f3dfdba4514887e426c9bf89567133adbf9452c",
+    optional = true,
 }
 cuda-host = {
     git = "https://github.com/NVlabs/cuda-oxide.git",
+    rev = "4f3dfdba4514887e426c9bf89567133adbf9452c",
     optional = true,
     features = ["async"],
 }
 cuda-core = {
     git = "https://github.com/NVlabs/cuda-oxide.git",
+    rev = "4f3dfdba4514887e426c9bf89567133adbf9452c",
     optional = true
 }
 cuda-async = {
     git = "https://github.com/NVlabs/cuda-oxide.git",
+    rev = "4f3dfdba4514887e426c9bf89567133adbf9452c",
     optional = true
 }
 tokio = {
