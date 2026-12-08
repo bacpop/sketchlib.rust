@@ -1,0 +1,59 @@
+name: Cargo Build and Clippy for CUDA GPU
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cuda-build:
+    runs-on: ubuntu-24.04
+    env:
+      CUDA_TOOLKIT_PATH: /usr/local/cuda-13.5
+      CLANG_PATH: /usr/bin/clang-23
+      LIBCLANG_PATH: /usr/lib/llvm-23/lib
+      OXIDE_REV: 4f3dfdba4514887e426c9bf89567133adbf9452c
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install CUDA Toolkit 13.5 and Clang 23
+        shell: bash
+        run: |
+          cuda_repo=https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64
+          cuda_keyring="$RUNNER_TEMP/cuda-keyring_1.1-1_all.deb"
+          curl --fail --silent --show-error --location --retry 3 \
+            "$cuda_repo/cuda-keyring_1.1-1_all.deb" --output "$cuda_keyring"
+          sudo dpkg -i "$cuda_keyring"
+
+          llvm_keyring=/etc/apt/keyrings/apt.llvm.org.asc
+          curl --fail --silent --show-error --location --retry 3 \
+            https://apt.llvm.org/llvm-snapshot.gpg.key --output "$RUNNER_TEMP/apt.llvm.org.asc"
+          sudo install -D -m 0644 "$RUNNER_TEMP/apt.llvm.org.asc" "$llvm_keyring"
+          printf 'deb [signed-by=%s] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main\n' "$llvm_keyring" \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list > /dev/null
+
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cuda-nvcc-13-5 libcurand-dev-13-5 clang-23 libclang-23-dev libclang-cpp23-dev libclang-common-23-dev
+
+          "$CUDA_TOOLKIT_PATH/bin/nvcc" --version
+          "$CLANG_PATH" --version
+          echo "$CUDA_TOOLKIT_PATH/bin" >> "$GITHUB_PATH"
+
+      - name: Install cargo-oxide
+        run: cargo +1.99.1 install --git https://github.com/NVIDIA/cuda-rust.git --rev "$OXIDE_REV" cargo-oxide
+
+      - name: Compile with `gpu` feature enabled
+        run: cargo oxide build --features gpu
+
+      - name: Lint with GPU feature enabled
+        env:
+          RUSTC_BOOTSTRAP: "1"
+        run: cargo clippy --features gpu --all-targets

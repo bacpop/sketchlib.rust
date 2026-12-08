@@ -198,6 +198,10 @@ use crate::io::{
 pub mod hashing;
 
 pub mod utils;
+
+#[cfg(feature = "gpu")]
+pub mod gpu;
+
 use crate::utils::get_progress_bar;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::utils::strip_sketch_extension;
@@ -308,7 +312,21 @@ pub fn main() -> Result<(), Error> {
             ref_completeness_file,
             query_completeness_file,
             completeness_cutoff,
+            gpu,
+            #[cfg(feature = "gpu")]
+            max_sketch_batch,
+            #[cfg(feature = "gpu")]
+            max_in_flight_tiles,
+            ..
         } => {
+            #[cfg(not(feature = "gpu"))]
+            if !gpu.is_empty() {
+                bail!(
+                    "GPU support is not enabled; rebuild with `cargo oxide build --features gpu`."
+                );
+            }
+            let use_gpu = !gpu.is_empty() && query_db.is_none();
+
             if knn.is_none() {
                 // Dense path streams output via an internal writer thread running
                 // concurrently with compute (mirrors Sketch/Append/Inverted Build/Query).
@@ -326,11 +344,23 @@ pub fn main() -> Result<(), Error> {
                 .unwrap_or_else(|_| panic!("Could not read sketch metadata from {ref_db}.skm"));
 
             log::info!("Loading sketch data from {ref_db_name}.skd");
-            if let Some(subset_file) = subset {
-                let subset_names = read_subset_names(subset_file);
-                references.read_sketch_data_block(ref_db_name, &subset_names);
-            } else {
-                references.read_sketch_data(ref_db_name);
+            let subset_names = subset.as_ref().map(|file| read_subset_names(file));
+            #[cfg(feature = "gpu")]
+            if use_gpu {
+                gpu::validate_devices(gpu)?;
+                let device = gpu[0];
+                match subset_names.as_deref() {
+                    Some(names) => {
+                        references.read_sketch_data_block_pinned(ref_db_name, names, device)?;
+                    }
+                    None => references.read_sketch_data_pinned(ref_db_name, device)?,
+                }
+            }
+            if !use_gpu {
+                match subset_names.as_deref() {
+                    Some(names) => references.read_sketch_data_block(ref_db_name, names),
+                    None => references.read_sketch_data(ref_db_name),
+                }
             }
             log::info!("Read reference sketches:\n{references:?}");
             let n = references.number_samples_loaded();
@@ -366,42 +396,61 @@ pub fn main() -> Result<(), Error> {
             match queries {
                 None => {
                     // Ref v ref functions
-                    match knn {
-                        None => {
-                            // Self mode (dense)
-                            log::info!("Calculating all ref vs ref distances");
-                            log::info!("Streaming out in long matrix form");
-                            self_dists_all_stream(
-                                &mut output_file,
-                                &references,
-                                n,
-                                dist_type,
-                                args.quiet,
-                                ref_completeness_vec.as_ref(),
-                                *completeness_cutoff,
-                                *threads,
-                            )?;
+                    let knn = knn.map(|nn| {
+                        // Self mode: a genome cannot be its own neighbour.
+                        if nn >= n {
+                            log::warn!("knn={nn} is higher than number of samples={n}");
+                            n - 1
+                        } else {
+                            nn
                         }
-                        Some(mut nn) => {
-                            // Self mode (sparse): a genome cannot be its own neighbour
-                            if nn >= n {
-                                log::warn!("knn={nn} is higher than number of samples={n}");
-                                nn = n - 1;
+                    });
+                    #[cfg(feature = "gpu")]
+                    if use_gpu {
+                        gpu::self_dists_stream_multi(
+                            &mut output_file,
+                            &references,
+                            n,
+                            knn,
+                            dist_type,
+                            args.quiet,
+                            ref_completeness_vec.as_ref(),
+                            *completeness_cutoff,
+                            gpu,
+                            *max_sketch_batch,
+                            *max_in_flight_tiles,
+                        )?;
+                    }
+                    if !use_gpu {
+                        match knn {
+                            None => {
+                                log::info!("Calculating all ref vs ref distances");
+                                self_dists_all_stream(
+                                    &mut output_file,
+                                    &references,
+                                    n,
+                                    dist_type,
+                                    args.quiet,
+                                    ref_completeness_vec.as_ref(),
+                                    *completeness_cutoff,
+                                    *threads,
+                                )?;
                             }
-                            log::info!("Calculating sparse ref vs ref distances with {nn} nearest neighbours");
-                            let distances = self_dists_knn(
-                                &references,
-                                n,
-                                nn,
-                                dist_type,
-                                args.quiet,
-                                ref_completeness_vec.as_ref(),
-                                *completeness_cutoff,
-                            );
+                            Some(nn) => {
+                                log::info!("Calculating sparse ref vs ref distances with {nn} nearest neighbours");
+                                let distances = self_dists_knn(
+                                    &references,
+                                    n,
+                                    nn,
+                                    dist_type,
+                                    args.quiet,
+                                    ref_completeness_vec.as_ref(),
+                                    *completeness_cutoff,
+                                );
 
-                            log::info!("Writing out in sparse matrix form");
-                            write!(output_file, "{distances}")
-                                .expect("Error writing output distances");
+                                log::info!("Writing out in sparse matrix form");
+                                write!(output_file, "{distances}")?
+                            }
                         }
                     }
                 }
