@@ -89,7 +89,7 @@ impl KmerFilter {
     /// - Must call [`KmerFilter::init()`] before using.
     pub fn new(min_count: u16) -> Self {
         let buf_size =
-            f64::round(BLOOM_WIDTH as f64 * (BITS_PER_ENTRY as f64 / 8.0) / (u64::BITS as f64))
+            f64::round(BLOOM_WIDTH as f64 * (BITS_PER_ENTRY as f64) / (u64::BITS as f64))
                 as u64;
         Self {
             buf_size,

@@ -4,7 +4,7 @@ use anyhow::{bail, Error, Result};
 use core::panic;
 use std::fmt;
 use std::fs::File;
-use std::io::{BufReader, BufWriter};
+use std::io::{BufReader, BufWriter, Read};
 use std::mem;
 
 use hashbrown::{HashMap, HashSet};
@@ -148,8 +148,13 @@ impl MultiSketch {
     pub fn load_metadata(file_prefix: &str) -> Result<Self, Error> {
         let filename = format!("{file_prefix}.skm");
         log::info!("Loading sketch metadata from {filename}");
-        let skm_file = BufReader::new(File::open(&filename)?);
-        let decompress_reader = snap::read::FrameDecoder::new(skm_file);
+        Self::load_metadata_from_reader(BufReader::new(File::open(&filename)?), &filename)
+    }
+
+    /// Loads the metadata (.skm) from any reader, such as an open file or the file's bytes
+    /// (`&[u8]` is a reader). `source` names it in the legacy-format warning.
+    pub fn load_metadata_from_reader(skm: impl Read, source: &str) -> Result<Self, Error> {
+        let decompress_reader = snap::read::FrameDecoder::new(skm);
         let mut skm_obj: Self = ciborium::de::from_reader(decompress_reader)?;
 
         if skm_obj.is_legacy_format() {
@@ -159,7 +164,7 @@ impl MultiSketch {
                 &skm_obj.sketch_version
             };
             log::warn!(
-                "Sketch file {filename} was created with sketchlib v{found_version}, older than v{}.{}.{} — legacy mode in use, resketching advised.",
+                "Sketch file {source} was created with sketchlib v{found_version}, older than v{}.{}.{} — legacy mode in use, resketching advised.",
                 MIN_SKETCH_VERSION.0,
                 MIN_SKETCH_VERSION.1,
                 MIN_SKETCH_VERSION.2
@@ -180,6 +185,13 @@ impl MultiSketch {
         let mut multisketch = Self::load_metadata(file_prefix)?;
         multisketch.read_sketch_data(file_prefix);
         Ok(multisketch)
+    }
+
+    /// Loads a paired `.skm`/`.skd` database from bytes.
+    pub fn load_bytes(metadata: &[u8], data: &[u8]) -> Result<Self, Error> {
+        let mut sketches = Self::load_metadata_from_reader(metadata, "(.skm bytes)")?;
+        sketches.read_sketch_data_bytes(data)?;
+        Ok(sketches)
     }
 
     /// Number of samples loaded from the .skm/.skd
@@ -277,6 +289,32 @@ impl MultiSketch {
         );
         self.sketch_bins =
             sketch_reader.read_all_from_skd(self.sample_stride * self.sketch_metadata.len());
+    }
+
+    /// Reads all sketch bins from an already materialised `.skd` file.
+    pub fn read_sketch_data_bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        if !bytes.len().is_multiple_of(std::mem::size_of::<u64>()) {
+            bail!("sketch data length is not a multiple of eight bytes");
+        }
+        let expected = self
+            .sample_stride
+            .checked_mul(self.sketch_metadata.len())
+            .ok_or_else(|| anyhow::anyhow!("sketch data size overflows memory limits"))?;
+        // The length check above leaves no remainder.
+        let (chunks, _) = bytes.as_chunks::<8>();
+        let mut values = aligned_sketch_vec_with_capacity(chunks.len());
+        for chunk in chunks {
+            values.push(u64::from_le_bytes(*chunk));
+        }
+        if values.len() != expected {
+            bail!(
+                "sketch data contains {} bins but metadata requires {}",
+                values.len(),
+                expected
+            );
+        }
+        self.sketch_bins = values;
+        Ok(())
     }
 
     /// Read a subset of the bins from an .skd file, in a memory efficient manner
