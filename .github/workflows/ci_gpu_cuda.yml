@@ -1,4 +1,4 @@
-name: Cargo Build for CUDA GPU
+name: Cargo Build and Clippy for CUDA GPU
 
 on:
   push:
@@ -41,12 +41,19 @@ jobs:
 
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cuda-toolkit-13-5 clang-23 libclang-23-dev libclang-cpp23-dev libclang-common-23-dev
+            cuda-nvcc-13-5 libcurand-dev-13-5 clang-23 libclang-23-dev libclang-cpp23-dev libclang-common-23-dev
 
           "$CUDA_TOOLKIT_PATH/bin/nvcc" --version
           "$CLANG_PATH" --version
           echo "$CUDA_TOOLKIT_PATH/bin" >> "$GITHUB_PATH"
 
-      - run: cargo +1.99.1 install --git https://github.com/NVIDIA/cuda-rust.git --rev "$OXIDE_REV" cargo-oxide
+      - name: Install cargo-oxide
+        run: cargo +1.99.1 install --git https://github.com/NVIDIA/cuda-rust.git --rev "$OXIDE_REV" cargo-oxide
 
-      - run: cargo oxide build --features gpu
+      - name: Compile with `gpu` feature enabled
+        run: cargo oxide build --features gpu
+
+      - name: Lint with GPU feature enabled
+        env:
+          RUSTC_BOOTSTRAP: "1"
+        run: cargo clippy --features gpu --all-targets
