@@ -230,6 +230,37 @@ impl DistTile {
     }
 }
 
+// SHADER_SAFETY: both shaders are compiled without wgpu's runtime checks, so every array
+// index must be in range, every loop must end, and no integer division may be by zero.
+// Changing a shader, a buffer size, a binding or a dispatch count means rechecking these.
+//
+// calculate_distances.wgsl
+// - Dispatch: exactly tile_workgroups() workgroups, so query_idx < query_n in off-diagonal
+//   tiles; in diagonal tiles the search loop stops at query_idx <= ref_n - 1.
+// - make_tiles() drops tiles without distances: ref_n >= 1 off the diagonal, >= 2 on it.
+//   So workgroups_per_query >= 1 (it divides), and the search loop ends.
+// - Sketch reads, query_sketches and ref_sketches: index = sample + bin * bin_stride, with
+//   sample < bin_stride (tile range padded to 32) and bin < sketchsize64 * bbits = n_bins.
+//   Each binding starts at the k-mer's offset and runs to the end of a buffer of n_kmers *
+//   kmer_stride words, so at least kmer_stride = n_bins * bin_stride words remain.
+//   kmer_n is 1, so ref_start and query_start never move past the first k-mer.
+// - query_shared: SHARED_WORDS = sketchsize64 * bbits whenever use_shared, and both sides
+//   have the same sketchsize64 and bbits (is_compatible_with, and tilerange_strides checks
+//   bbits against bin_bits). It is never read or written without use_shared.
+// - output_dists, completeness, and the kernel's reads of the ref side: only when
+//   ref_idx < ref_n. Then dist_idx < n_distances() <= the output buffer, sized for the
+//   largest tile. The completeness indices are below n_ref (+ n_query off self mode).
+// - kmers: kmer_idx < kmer_n = 1, one element.
+// - Divisions: by WORKGROUP_SIZE (>= 1, ensured in get_distances_wgpu), workgroups_per_query
+//   (>= 1) and 2. All integers are unsigned, so no signed overflow.
+//
+// interleave_sketches.wgsl
+// - idx < total = n_kmers * n_bins * bin_stride = the interleaved buffer's words.
+// - sketch_slice: read only when sample_idx < n_samples, at an index below n_samples *
+//   words_per_sample, within this tile range's upload.
+// - The grid-stride loop ends: max_tilerange_size() keeps total + one stride within u32.
+// - Divisions: bin_stride >= 32; n_bins = sketchsize64 * bbits >= 1 (sketchsize64 > 0 is
+//   checked, and bbits equals BIN_BITS or LEGACY_BIN_BITS).
 
 /// Jaccard distances (or ANI), all-vs-all within `ref_sketches` (self mode) or between
 /// `query_sketches` and `ref_sketches`, computed tile by tile, with up to
@@ -313,6 +344,11 @@ pub async fn get_distances_wgpu(
     // Always among workgroup_sizes, so every tile has at least one size that fits
     let default_workgroup_size =
         DEFAULT_WORKGROUP_SIZE.min(max_workgroup_size) / subgroup_size * subgroup_size;
+    // Both shaders divide by WORKGROUP_SIZE, unchecked (SHADER_SAFETY)
+    ensure!(
+        default_workgroup_size > 0,
+        "No usable workgroup size: subgroups of {subgroup_size}, device maximum {max_workgroup_size}"
+    );
 
     // Sketches as stored, [sample][k-mer][bin] (the same strides for both sets, as they are
     // compatible)
@@ -424,8 +460,16 @@ pub async fn get_distances_wgpu(
 
     // Now we compile the kernel/shader, and prepare to put it as a execution pipeline
 
-    // For embedding at compilation time:
-    let shader = device.create_shader_module(wgpu::include_wgsl!("calculate_distances.wgsl"));
+    // For embedding at compilation time. Compiled without wgpu's runtime checks (bounds,
+    // loop bounding and integer division): see SHADER_SAFETY for why no access, loop or
+    // division needs them
+    // SAFETY: SHADER_SAFETY, above get_distances_wgpu
+    let shader = unsafe {
+        device.create_shader_module_trusted(
+            wgpu::include_wgsl!("calculate_distances.wgsl"),
+            wgpu::ShaderRuntimeChecks::unchecked(),
+        )
+    };
 
     // For runtime recompilation, useful for debugging:
     // let shader_source = std::fs::read_to_string("/home/vrbouza/Projects/Miscellaneous/tests_wgpu/sketchlib.rust/src/gpu/calculate_distances.wgsl").expect("Failed to read WGSL shader");
@@ -438,8 +482,13 @@ pub async fn get_distances_wgpu(
     // );
 
     // The interleaving kernel (interleave_sketches.wgsl)
-    let interleave_shader =
-        device.create_shader_module(wgpu::include_wgsl!("interleave_sketches.wgsl"));
+    // SAFETY: SHADER_SAFETY, above get_distances_wgpu
+    let interleave_shader = unsafe {
+        device.create_shader_module_trusted(
+            wgpu::include_wgsl!("interleave_sketches.wgsl"),
+            wgpu::ShaderRuntimeChecks::unchecked(),
+        )
+    };
     let interleave_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some("interleave_sketches"),
         layout: None,
@@ -814,7 +863,10 @@ fn max_tilerange_size(
             size.div_ceil(u64::from(workgroup_size)) * size <= max_workgroups
                 && size * size * std::mem::size_of::<f32>() as u64 <= max_binding
                 && tilerange_words * std::mem::size_of::<u64>() as u64 <= max_binding
-                && tilerange_words <= u64::from(u32::MAX)
+                // interleave_sketches.wgsl's grid-stride index (idx += workgroups * size) must
+                // not wrap around u32: its loop runs without wgpu's loop bounding
+                && tilerange_words + max_workgroups * u64::from(workgroup_size)
+                    <= u64::from(u32::MAX)
         })
         .context("This device can't fit a tile of two samples")
 }
