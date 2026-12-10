@@ -20,6 +20,8 @@ Measured repeats of a combination can run concurrently on different GPU
 groups, including groups with different GPU models. Each group warms up a
 combination before measuring it for the first time. The CSV's ``phase`` and
 ``gpu_ids`` columns identify warm-ups, measurements, and their assigned GPUs.
+GNU /usr/bin/time records peak host resident memory in KiB in ``max_rss_kib``
+for each run. Use a fresh output file when switching from the old CSV format.
 """
 
 import argparse
@@ -30,6 +32,7 @@ import itertools
 from pathlib import Path
 import shlex
 import subprocess
+from tempfile import NamedTemporaryFile
 import time
 
 
@@ -82,9 +85,12 @@ def run_repeat(args, repo, binary, database, gpu_group, combination, repeat, war
         for iteration in iterations:
             print(f"{phase} {iteration}/{count}: {command_text}", flush=True)
             timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
-            started = time.perf_counter()
-            result = subprocess.run(command, cwd=repo, stdout=subprocess.DEVNULL)
-            elapsed = time.perf_counter() - started
+            with NamedTemporaryFile() as rss_file:
+                timed_command = ["/usr/bin/time", "-q", "-f", "%M", "-o", rss_file.name, "--", *command]
+                started = time.perf_counter()
+                result = subprocess.run(timed_command, cwd=repo, stdout=subprocess.DEVNULL)
+                elapsed = time.perf_counter() - started
+                max_rss_kib = int(rss_file.read())
             rows.append({
                 "timestamp_utc": timestamp,
                 "database": database,
@@ -101,6 +107,7 @@ def run_repeat(args, repo, binary, database, gpu_group, combination, repeat, war
                 "elapsed_seconds": f"{elapsed:.6f}",
                 "exit_code": result.returncode,
                 "command": command_text,
+                "max_rss_kib": max_rss_kib,
             })
             print(f"GPUs {gpu_ids}: exit={result.returncode}, elapsed={elapsed:.3f}s", flush=True)
     return rows
@@ -223,6 +230,7 @@ def main():
         "timestamp_utc", "database", "phase", "iteration", "gpu_count",
         "gpu_ids", "max_sketch_batch", "max_in_flight_tiles", "threads",
         "kmer", "knn", "distance", "elapsed_seconds", "exit_code", "command",
+        "max_rss_kib",
     ]
     write_header = not output.exists() or output.stat().st_size == 0
 
