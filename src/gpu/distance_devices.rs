@@ -16,6 +16,7 @@ use std::{
     sync::Arc,
 };
 
+/// The full-block and short-edge shapes in the upper-triangular tile grid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TileKind {
     FullDiagonal,
@@ -27,6 +28,7 @@ pub(super) enum TileKind {
 impl TileKind {
     const COUNT: usize = 4;
 
+    /// Classify a tile from its diagonal flag and query block width.
     pub fn new(diagonal: bool, queries: usize, block: usize) -> Self {
         // In the upper-triangular traversal, only the query block can be
         // shorter than `block` on an off-diagonal tile.
@@ -38,6 +40,7 @@ impl TileKind {
         }
     }
 
+    /// Return whether both sides of the tile use the same sketch block.
     pub fn is_diagonal(self) -> bool {
         matches!(self, Self::FullDiagonal | Self::TailDiagonal)
     }
@@ -60,6 +63,7 @@ impl Geometry {
     }
 }
 
+/// Check visible device IDs and support for sharing pinned input.
 pub(super) fn validate(ids: &[usize]) -> Result<()> {
     ensure!(!ids.is_empty(), "Select at least one GPU");
     let count = CudaContext::device_count()? as usize;
@@ -103,6 +107,7 @@ pub(super) struct DistanceDevice {
     pub pairs: usize,
 }
 impl DistanceDevice {
+    /// Load the kernels and copy the shared sketch metadata to this device.
     pub fn new(id: usize, kmers: &[usize], completeness: &[f32]) -> Result<Self> {
         let context = with_cuda_context(id, Arc::clone)?;
         context.bind_to_thread()?;
@@ -185,6 +190,7 @@ fn geometries(n: usize, block: usize) -> Vec<Geometry> {
 }
 
 fn footprint(geometry: Geometry, sketch_bytes: usize, selection_bytes: usize) -> Result<usize> {
+    // Both inputs need room for the uploaded and interleaved copies.
     let sketches = geometry
         .refs
         .checked_add(geometry.queries)
@@ -201,8 +207,10 @@ fn footprint(geometry: Geometry, sketch_bytes: usize, selection_bytes: usize) ->
         .context("GPU tile byte size overflow")
 }
 
+/// Common block size, per-device slot counts and largest output sizes.
 pub(super) struct MemoryPlan {
     pub block: usize,
+    /// Slot counts in the order of the selected devices.
     pub limits: Vec<usize>,
     pub max_distances: usize,
     pub max_candidates: Option<usize>,
@@ -210,6 +218,7 @@ pub(super) struct MemoryPlan {
     selections: Option<Vec<[Option<topk::PreparedSelection>; TileKind::COUNT]>>,
 }
 impl MemoryPlan {
+    /// Get the cached CUB plan for a nonempty tile, or `None` for dense output.
     pub fn selection(
         &self,
         device_index: usize,
@@ -220,6 +229,7 @@ impl MemoryPlan {
         })
     }
 
+    /// Size output buffers and limit concurrent tiles for the selected devices.
     pub fn new(
         n: usize,
         requested_block: usize,
@@ -254,6 +264,8 @@ impl MemoryPlan {
             let mut max_distances = 0;
             let mut max_candidates = 0;
             let mut selections = knn.map(|_| Vec::with_capacity(devices.len()));
+            // One plan per nonempty shape is enough, but CUB workspace sizes
+            // can differ across devices.
             for device in devices {
                 let mut worst = 0;
                 let mut device_selections = [None; TileKind::COUNT];
@@ -354,6 +366,8 @@ fn admission(
         .map(|(&budget, &bytes)| requested.min(budget / bytes.max(1)))
         .collect();
     if let Some(i) = caps.iter().position(|&cap| cap == 0) {
+        // Every selected GPU needs room for at least one tile. Retry with a
+        // smaller block so all devices still use the same tile grid.
         ensure!(
             block > 1,
             "GPU {}: one minimum-size tile needs {} bytes, above its {} byte memory budget",
@@ -367,6 +381,7 @@ fn admission(
     }
 }
 fn distribute(caps: &[usize], tiles: usize) -> Vec<usize> {
+    // Share slots round-robin without allocating more slots than tiles.
     let mut limits = vec![0; caps.len()];
     let mut remaining = tiles.min(caps.iter().fold(0usize, |n, &cap| n.saturating_add(cap)));
     while remaining > 0 {
@@ -386,12 +401,14 @@ pub(super) struct TileQueue<I: Iterator, B> {
     ready: VecDeque<(usize, B)>,
 }
 impl<I: Iterator, B> TileQueue<I, B> {
+    /// Pair a shared tile iterator with the initially available device slots.
     pub fn new(tiles: I, ready: VecDeque<(usize, B)>) -> Self {
         Self {
             tiles: tiles.peekable(),
             ready,
         }
     }
+    /// Take the next tile only when a device slot is available.
     pub fn take(&mut self) -> Option<(I::Item, usize, B)> {
         if self.ready.is_empty() || self.tiles.peek().is_none() {
             return None;
@@ -399,6 +416,7 @@ impl<I: Iterator, B> TileQueue<I, B> {
         let (device, buffer) = self.ready.pop_front().unwrap();
         Some((self.tiles.next().unwrap(), device, buffer))
     }
+    /// Return the slot to its device after host consumption.
     pub fn release(&mut self, device: usize, buffer: B) {
         self.ready.push_back((device, buffer));
     }

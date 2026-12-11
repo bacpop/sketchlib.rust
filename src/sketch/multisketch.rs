@@ -292,7 +292,12 @@ impl MultiSketch {
         }
     }
 
-    /// Read all the sketch bins from an .skd file
+    /// Read all bins from `{file_prefix}.skd` into CPU memory in file order.
+    /// This replaces any previously loaded subset.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the file cannot be read or its size disagrees with the metadata.
     pub fn read_sketch_data(&mut self, file_prefix: &str) {
         let filename = format!("{file_prefix}.skd");
         log::debug!(
@@ -314,7 +319,11 @@ impl MultiSketch {
         self.block_reindex = None;
     }
 
-    /// Read a subset of the bins from an .skd file, in a memory efficient manner
+    /// Read selected sketches from a memory-mapped .skd file in `names` order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a name is unknown or the selected sketch data cannot be read.
     pub fn read_sketch_data_block(&mut self, file_prefix: &str, names: &[String]) {
         let (block_reindex, read_indices) = self
             .subset_indices(names)
@@ -335,7 +344,8 @@ impl MultiSketch {
     }
 
     fn subset_indices(&self, names: &[String]) -> Result<(Vec<usize>, Vec<usize>)> {
-        // Find the given names in the sketch metadata
+        // Keep metadata positions for names and file positions for reading
+        // the bins, both in the order requested by the caller.
         let mut block_reindex = Vec::with_capacity(names.len());
         let mut read_indices = Vec::with_capacity(names.len());
         for name in names {
@@ -349,7 +359,7 @@ impl MultiSketch {
         Ok((block_reindex, read_indices))
     }
 
-    /// Get the bins for a given sketch index at a given k-mer index
+    /// Get the bins for one k-mer length of a sketch in loaded sample order.
     pub fn get_sketch_slice(&self, sketch_idx: usize, k_idx: usize) -> &[u64] {
         debug_assert!(sketch_idx < self.sketch_metadata.len());
         let s1_offset = sketch_idx * self.sample_stride + k_idx * self.kmer_stride;
@@ -358,7 +368,8 @@ impl MultiSketch {
         s1_slice
     }
 
-    /// Get the bins for a all sketches. For GPU
+    /// Borrow the packed bins in sample order, then k-mer length order.
+    /// After a subset read, sample order is the order requested by the caller.
     pub fn get_sketch_all(&self) -> &[u64] {
         self.sketch_bins.as_slice()
     }
@@ -505,7 +516,7 @@ impl MultiSketch {
         append_batch(&sketch_reader, &mut sketch_writer, &indices_to_keep)
     }
 
-    /// Get the (bin, kmer, sample) strides
+    /// Return the bin, k-mer and sample strides, measured in `u64` words.
     pub fn get_strides(&self) -> (usize, usize, usize) {
         (self.bin_stride, self.kmer_stride, self.sample_stride)
     }
@@ -514,6 +525,13 @@ impl MultiSketch {
 #[cfg(feature = "gpu")]
 impl MultiSketch {
     /// Read all sketch data directly into pinned memory for GPU distances.
+    /// Use a visible CUDA device ordinal and a prefix without the .skd suffix.
+    /// On success, the loaded samples are in file order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if CUDA allocation fails or the file is unreadable or
+    /// has the wrong size.
     pub fn read_sketch_data_pinned(&mut self, file_prefix: &str, device_id: usize) -> Result<()> {
         let mut words = with_cuda_context(device_id, |ctx| {
             PinnedHostBuffer::zeroed(ctx, self.sample_stride * self.sketch_metadata.len())
@@ -532,6 +550,12 @@ impl MultiSketch {
     }
 
     /// Read selected sketches directly into pinned memory, preserving name order.
+    /// Use a visible CUDA device ordinal and a prefix without the .skd suffix.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unknown names, CUDA allocation failures or
+    /// unreadable sketch data.
     pub fn read_sketch_data_block_pinned(
         &mut self,
         file_prefix: &str,
@@ -557,6 +581,7 @@ impl MultiSketch {
         Ok(())
     }
 
+    /// Borrow the shared pinned allocation so pending transfers can retain it.
     pub(crate) fn pinned_sketches(&self) -> Option<&Arc<PinnedHostBuffer<u64>>> {
         match &self.sketch_bins {
             SketchStorage::Pinned(words) => Some(words),

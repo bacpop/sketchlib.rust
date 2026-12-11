@@ -43,6 +43,7 @@ struct View {
         size_t j = neighbour(row, q);
         size_t a = row < j ? row : j;
         size_t b = row < j ? j : row;
+        // Count pairs in earlier rows, then skip to column b in row a.
         return a * (2 * samples - a - 1) / 2 + b - a - 1;
     }
 };
@@ -60,6 +61,7 @@ struct IdAt {
 };
 using Keys = thrust::transform_iterator<KeyAt, Count>;
 using Ids = thrust::transform_iterator<IdAt, Count>;
+// Segment numbers run through the chunks of one row before the next row.
 struct KeyRows {
     View view; size_t chunks;
     __host__ __device__ Keys operator()(size_t segment) const {
@@ -76,6 +78,7 @@ template<class T> struct Outputs {
     T* ptr; size_t width, chunks, k;
     __host__ __device__ T* operator()(size_t segment) const {
         // Null pointers are used only by host-side workspace queries.
+        // Full chunks each get k slots. The short final chunk uses the tail.
         return ptr ? ptr + (segment / chunks) * width + (segment % chunks) * k : nullptr;
     }
 };
@@ -99,11 +102,13 @@ auto environment(cudaStream_t stream) {
 // Trusted Rust callers validate dimensions and bind the owning device. Null
 // workspace queries CUB scratch; execution uses the supplied capacity directly.
 // All pointers/stream remain caller-owned, with no allocation or synchronization.
+// Report the limits of the compiled batched path to the Rust planner.
 extern "C" void sketchlib_topk_limits(size_t* chunk, size_t* k) noexcept {
     *chunk = chunk_size;
     *k = batched_k;
 }
 
+// Select from all chunks in one CUB call. output_width is the row stride.
 extern "C" int sketchlib_batched_topk(void* temp, size_t* bytes, const View* input,
     size_t chunks, size_t output_width, int k, int segments,
     float* out_keys, uint32_t* out_ids, void* raw_stream) noexcept {
@@ -124,6 +129,7 @@ extern "C" int sketchlib_batched_topk(void* temp, size_t* bytes, const View* inp
     }
 }
 
+// Select from whole rows when k is too large for the batched path.
 extern "C" int sketchlib_rows_topk(void* temp, size_t* bytes, const View* input,
     size_t rows, size_t k, float* out_keys, uint32_t* out_ids, void* raw_stream) noexcept {
     try {
@@ -151,6 +157,7 @@ extern "C" int sketchlib_rows_topk(void* temp, size_t* bytes, const View* input,
     }
 }
 
+// Translate a CUDA status for the Rust error message.
 extern "C" const char* sketchlib_topk_error_string(int status) noexcept {
     return cudaGetErrorString(static_cast<cudaError_t>(status));
 }

@@ -50,7 +50,7 @@ pub fn set_k(sketches: &MultiSketch, kmer: Option<usize>, ani: bool) -> Result<D
     Ok(dist_type)
 }
 
-// Add to distances, only keep the best knn or fewer
+/// Keep up to `knn` smallest items in the heap. `knn` must be positive.
 #[inline(always)]
 pub(crate) fn push_heap<T: PartialOrd + Ord>(heap: &mut BinaryHeap<T>, dist_item: T, knn: usize) {
     if heap.len() < knn || dist_item < *heap.peek().unwrap() {
@@ -62,6 +62,8 @@ pub(crate) fn push_heap<T: PartialOrd + Ord>(heap: &mut BinaryHeap<T>, dist_item
 }
 
 /// Finish a Jaccard/ANI kNN row using the same ordering for CPU and GPU results.
+/// The output slice must have one entry per heap item. For ANI, convert the
+/// ranking distance back to similarity after sorting.
 pub(crate) fn write_jaccard_heap(
     heap: BinaryHeap<SparseJaccard>,
     row_dist_slice: &mut [SparseJaccard],

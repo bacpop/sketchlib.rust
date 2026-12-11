@@ -128,10 +128,11 @@ pub struct SketchArrayReader {
 }
 
 impl SketchArrayReader {
-    /// Open an .skd or .skq file for reading
+    /// Open an .skd or .skq file. Set `mmap` to enable subset reads.
     ///
-    /// If `mmap` is true, will memorymap the underlying file, which is more
-    /// efficient when reading subsets of data from the file
+    /// # Panics
+    ///
+    /// Panics if opening or mapping fails. Use [`Self::try_open`] to handle errors.
     pub fn open(
         filename: &str,
         mmap: bool,
@@ -143,7 +144,8 @@ impl SketchArrayReader {
             .unwrap_or_else(|err| panic!("Could not read from {filename}: {err}"))
     }
 
-    /// Fallible opening for loaders that propagate I/O errors.
+    /// Open an .skd or .skq file, returning any open or mapping error.
+    /// Set `mmap` to enable subset reads.
     pub fn try_open(
         filename: &str,
         mmap: bool,
@@ -182,7 +184,11 @@ impl SketchArrayReader {
         flat_sketch_array
     }
 
-    /// Read all sketch data from an .skd into memory
+    /// Read an .skd into an aligned allocation of `total_number_bins` words.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the file length differs from the requested size or the read fails.
     pub fn read_all_from_skd(&mut self, total_number_bins: usize) -> SketchVec {
         let mut flat_sketch_array = aligned_sketch_vec_filled(total_number_bins, 0);
         self.read_all_into(&mut flat_sketch_array)
@@ -191,6 +197,8 @@ impl SketchArrayReader {
     }
 
     /// Read a complete .skd file directly into its final host allocation.
+    /// Start with a fresh reader and a destination sized to the file in
+    /// `u64` words. A size mismatch or failed read returns an error.
     pub fn read_all_into(&mut self, destination: &mut [u64]) -> Result<()> {
         ensure!(
             self.sketch_reader.get_ref().metadata()?.len() == mem::size_of_val(destination) as u64,
@@ -202,8 +210,11 @@ impl SketchArrayReader {
         Ok(())
     }
 
-    /// Read selected samples from an .skd into memory, providing the selected
-    /// samples with `sample_indices`
+    /// Read selected samples from a memory-mapped .skd into aligned memory.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`Self::read_batch_into`] fails.
     pub fn read_batch_from_skd(&self, sample_indices: &[usize], sample_stride: usize) -> SketchVec {
         let mut flat_sketch_array =
             aligned_sketch_vec_filled(sample_stride * sample_indices.len(), 0);
@@ -213,6 +224,14 @@ impl SketchArrayReader {
     }
 
     /// Copy selected samples from the mmap directly into the destination.
+    /// Samples follow `sample_indices` order. A repeated index copies the
+    /// sample again.
+    ///
+    /// # Errors
+    ///
+    /// Requires a memory map, a positive `sample_stride` in `u64` words, and
+    /// a destination of exactly `sample_indices.len() * sample_stride` words.
+    /// Returns an error for invalid sizes or out-of-bounds indices.
     pub fn read_batch_into(
         &self,
         sample_indices: &[usize],

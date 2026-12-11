@@ -325,6 +325,7 @@ pub fn main() -> Result<(), Error> {
                     "GPU support is not enabled; rebuild with `cargo oxide build --features gpu`."
                 );
             }
+            // Reference-vs-query comparisons still use the CPU path.
             let use_gpu = !gpu.is_empty() && query_db.is_none();
 
             if knn.is_none() {
@@ -348,6 +349,8 @@ pub fn main() -> Result<(), Error> {
             #[cfg(feature = "gpu")]
             if use_gpu {
                 gpu::validate_devices(gpu)?;
+                // Allocate pinned input once using the first device's context.
+                // Validation has checked that every selected device can share it.
                 let device = gpu[0];
                 match subset_names.as_deref() {
                     Some(names) => {

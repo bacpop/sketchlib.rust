@@ -30,7 +30,11 @@ pub(super) fn jaccard_index_generic<const BB: usize>(
     jaccard_index
 }
 
-/// Returns the Jaccard index between two samples
+/// Estimate Jaccard similarity for two packed, current-format sketches.
+///
+/// `sketchsize64` is the number of groups of 64 bins, before counting bit
+/// planes. Apply completeness correction when both values are supplied and
+/// their product reaches the cutoff.
 pub fn jaccard_index(
     sketch1: &[u64],
     sketch2: &[u64],
@@ -298,14 +302,16 @@ mod tests {
     }
 }
 
-/// Converts between Jaccard distance and ANI, using a Poisson model of mutations
+/// Convert Jaccard similarity to an ANI fraction for k-mer length `k`,
+/// using a Poisson model of mutations.
 #[inline(always)]
 #[cfg_attr(feature = "gpu", cuda_device::device)]
 pub fn ani_pois(jaccard: f64, k: f64) -> f64 {
     0.0_f64.max(1.0 + 1.0 / k * (((2.0 * jaccard) / (1.0 + jaccard)).ln()))
 }
 
-/// Completeness correction for MAGs
+/// Adjust a Jaccard similarity for two sample completeness fractions.
+/// The caller applies any cutoff and caps the result if needed.
 #[inline(always)]
 pub fn completeness_correction(jaccard: f64, c1: f64, c2: f64) -> f64 {
     jaccard / (c1 * c2 / (c1 + c2 - c1 * c2))
@@ -353,8 +359,9 @@ pub(super) fn core_acc_dist_generic<const BB: usize>(
     simple_linear_regression(xsum, ysum, xysum, xsquaresum, ysquaresum, n)
 }
 
-/// Core and accessory distances between two sketches, using the PopPUNK regression
-/// model
+/// Return `(core, accessory)` distances from the PopPUNK regression.
+/// Use compatible current-format sketches with at least two k-mer lengths.
+/// Sample indices and optional completeness values follow loaded sample order.
 // `distances::mod` dispatches via `core_acc_dist_generic::<BB>` directly;
 // kept as a named, behaviorally-unchanged entry point.
 #[allow(dead_code)]

@@ -34,6 +34,7 @@ import time
 
 
 def integer_values(value):
+    """Parse comma-separated integers and inclusive ranges"""
     values = []
     try:
         for item in value.split(","):
@@ -56,6 +57,7 @@ def integer_values(value):
 
 
 def positive_integer_values(value):
+    """Parse a list of strictly positive integers"""
     values = integer_values(value)
     if any(number < 1 for number in values):
         raise argparse.ArgumentTypeError("values must be positive")
@@ -63,6 +65,7 @@ def positive_integer_values(value):
 
 
 def run_repeat(args, repo, binary, database, gpu_group, combination, repeat, warmups):
+    """Record warm-ups and one measured repeat, timing the whole CLI process"""
     batch, in_flight, threads, kmer, knn = combination
     gpu_ids = ",".join(map(str, gpu_group))
     command = [
@@ -107,6 +110,7 @@ def run_repeat(args, repo, binary, database, gpu_group, combination, repeat, war
 
 
 def run_gpu_count(args, repo, binary, database, gpu_count):
+    """Yield timing rows as disjoint GPU groups finish their jobs"""
     gpu_groups = [
         tuple(args.gpu_ids[start:start + gpu_count])
         for start in range(0, len(args.gpu_ids) - gpu_count + 1, gpu_count)
@@ -149,6 +153,7 @@ def run_gpu_count(args, repo, binary, database, gpu_count):
 
 
 def main():
+    """Run the parameter sweep and write its timing rows to CSV"""
     repo = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(
         description=__doc__,

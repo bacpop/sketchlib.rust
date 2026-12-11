@@ -1,3 +1,6 @@
+//! CUDA self-distances and nearest neighbours for sketch collections.
+//! Load the sketches into pinned host memory before calling the distance API.
+
 use std::collections::{BinaryHeap, VecDeque};
 use std::fmt::Write as FmtWrite;
 use std::future::Future;
@@ -92,6 +95,8 @@ fn calc_jaccard_index(
 mod kernels {
     use super::*;
 
+    /// Compute one pair per thread, using packed upper-triangle output for
+    /// diagonal tiles and row-major output for rectangular tiles.
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(domain = 1, block = (256, 1, 1))]
@@ -161,12 +166,12 @@ mod kernels {
         }
     }
 
+    /// Change the layout from `[sample][k-mer][bin]` to `[k-mer][bin][sample]`
+    /// so adjacent samples are contiguous on the device.
+    /// `n_bins` includes all bit planes.
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(domain = 1, block = (256, 1, 1))]
-    // Host [sample][k-mer][bin] -> device [k-mer][bin][sample].
-    // Strides (bin, k-mer, sample): (1, n_bins, n_bins * n_kmers)
-    // -> (n_samples, n_samples * n_bins, 1). n_bins includes all bit planes.
     pub fn interleave_sketches(
         sketch_slice: &[u64],
         n_samples: usize,
@@ -177,7 +182,6 @@ mod kernels {
         let idx = thread::index_1d();
         let idx_raw = idx.get();
 
-        // In the output, k-mer outer index, then bin, then sample
         if let Some(interleaved_elem) = interleaved.get_mut(idx) {
             let sample_idx = idx_raw % n_samples;
             let bin_idx = (idx_raw / n_samples) % n_bins;
@@ -217,6 +221,8 @@ impl DistTile {
     ) -> Self {
         let n = sketches.number_samples_loaded();
         let n_blocks = n.div_ceil(max_sketch_batch);
+        // Visit each block on the diagonal. Within that block, store only
+        // distinct pairs from its strict upper triangle.
         let block_i = calc_row_idx_diag(tile_idx, n_blocks);
         let block_j = calc_col_idx_diag(tile_idx, block_i, n_blocks);
         let start_i = block_i * max_sketch_batch;
@@ -290,6 +296,7 @@ impl DistTile {
         let query_slice = &self.sketches[self.query_bins.clone()];
         let host_sketches = Arc::clone(&self.sketches);
         let module_owner = module.clone();
+        // CUB keeps the smallest scores, so rank ANI as 1 - ANI in kNN mode.
         let inverse_ani = selection.is_some();
 
         // https://nvidia.github.io/cuda-rust/cuda-oxide/async-programming/concurrent-execution.html
@@ -500,18 +507,8 @@ impl DistTile {
     }
 }
 
-/// Write GPU self-distances using at most `max_in_flight_tiles` concurrent tiles.
-/// Slots remain occupied through CPU consumption; larger limits can increase
-/// pinned host and device memory use. This limit does not set the CUDA stream count.
-/// `None` streams every unordered pair without a global ordering guarantee;
-/// `Some(k)` selects kNN.
-/// Completeness correction uses f32, including its pair-product cutoff test;
-/// values very close to the cutoff can take a different branch from CPU f64.
-/// Direct callers must configure Rayon as for CPU streaming: dense mode needs
-/// at least two workers, with one reserved for the writer; kNN needs no reservation.
-/// CPU tasks within and across tiles share that pool independently of the tile limit.
-/// Sketches must be loaded with `MultiSketch::read_sketch_data_pinned()` or
-/// `MultiSketch::read_sketch_data_block_pinned()`; ordinary host storage is rejected.
+/// Write self-distances on one CUDA device.
+/// See [`self_dists_stream_multi`] for input requirements and output order.
 pub fn self_dists_stream<W: IoWrite + Send>(
     writer: &mut W,
     sketches: &MultiSketch,
@@ -540,18 +537,38 @@ pub fn self_dists_stream<W: IoWrite + Send>(
     )
 }
 
-/// Validate unique visible CUDA ordinals and shared pinned-memory support.
-/// Call before loading large sketch collections to report invalid devices early.
+/// Check that the list contains one or more unique, visible CUDA device IDs
+/// and that every selected device supports unified addressing.
+/// Call this before allocating pinned sketch storage.
 pub fn validate_devices(device_ids: &[usize]) -> Result<(), Error> {
     distance_devices::validate(device_ids)
 }
 
-/// Process self-distance tiles across selected GPUs, with one stream pool per
-/// device. The in-flight limit is per GPU and includes host consumption. With
-/// multiple devices, a common block size and per-device admission limits may be
-/// reduced to fit 80% of currently free VRAM. Single-device limits are unchanged.
-/// Pinned input sharing requires unified addressing on all devices. The caller
-/// must configure Rayon as documented for `self_dists_stream`.
+/// Write self-distances for at least 256 current-format sketches on selected GPUs.
+///
+/// Load the input with [`MultiSketch::read_sketch_data_pinned`] or
+/// [`MultiSketch::read_sketch_data_block_pinned`]. Use one k-mer length with
+/// Jaccard distance or ANI. Optional completeness values must follow loaded
+/// sample order. The pair-product cutoff uses `f32`, so values near the cutoff
+/// can behave differently from the CPU calculation.
+///
+/// With `knn = None`, write each unordered pair once, in no fixed order. Dense
+/// mode needs at least two Rayon workers, including one for writing. With
+/// `Some(k)`, write each sample's neighbours best first, with `1 <= k < n`.
+/// Equal scores at the cutoff can produce different valid neighbours.
+///
+/// Both tile limits must be positive. The in-flight limit applies per GPU
+/// through host consumption. On multi-GPU runs, reduce the common block size
+/// or per-device tile limits as needed to fit 80% of free memory on each GPU.
+///
+/// # Errors
+///
+/// Returns an error for unsupported inputs or failed CUDA or output operations.
+/// Dense output may already be partly written when an error occurs.
+///
+/// # Panics
+///
+/// Panics if `n` differs from the number of loaded samples.
 pub fn self_dists_stream_multi<W: IoWrite + Send>(
     writer: &mut W,
     sketches: &MultiSketch,
@@ -788,6 +805,8 @@ pub fn self_dists_stream_multi<W: IoWrite + Send>(
                             });
                             consumers.spawn(async move {
                                 let result = done_rx.await.context("GPU tile consumer stopped")??;
+                                // Wait for the writer as well as the formatter so
+                                // unfinished output still counts against the tile limit.
                                 written_rx.await.context("GPU distance writer stopped")?;
                                 Ok::<_, Error>((device_index, result))
                             });

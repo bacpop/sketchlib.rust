@@ -48,6 +48,8 @@ impl<O: Send, F: FnOnce(&ExecutionContext) -> Result<O, DeviceError> + Send> Int
     }
 }
 
+/// Copy a host slice to the device on the operation's stream.
+/// The caller must keep the source alive until the copy completes.
 pub(super) fn h2d<T: DeviceCopy + Send + Sync + 'static>(
     host_data: &[T],
 ) -> impl DeviceOperation<Output = DeviceBox<[T]>> + '_ {
@@ -64,6 +66,7 @@ pub(super) fn h2d<T: DeviceCopy + Send + Sync + 'static>(
         Ok(buffer)
     })
 }
+/// Allocate a device buffer and zero its bytes on the operation's stream.
 pub(super) fn zeroed<T: DeviceCopy + Send>(
     n: usize,
 ) -> impl DeviceOperation<Output = DeviceBox<[T]>> {
