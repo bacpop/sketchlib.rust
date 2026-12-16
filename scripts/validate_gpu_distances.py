@@ -27,6 +27,7 @@ KNN = 10
 
 
 def run(command, repo, log, expected_failure=False):
+    """Log a subprocess and check its exit status or expected disk-full error"""
     print("RUN " + shlex.join(map(str, command)), flush=True)
     start = time.monotonic()
     with log.open("w") as stream:
@@ -53,6 +54,7 @@ def run(command, repo, log, expected_failure=False):
 
 
 def read_output(path, dense=False, names=None, ani=False):
+    """Read unordered dense pairs or ordered kNN rows from a distance TSV"""
     rows = {}
     pairs = {}
     with path.open() as stream:
@@ -96,6 +98,7 @@ def read_output(path, dense=False, names=None, ani=False):
 
 
 def compare_dense(reference, candidate):
+    """Check that each candidate distance agrees with the CPU result"""
     error = max(abs(reference[pair] - candidate[pair]) for pair in reference)
     if error > TOLERANCE:
         raise ValueError(f"Dense CPU/GPU maximum absolute error {error} > {TOLERANCE}")
@@ -103,6 +106,7 @@ def compare_dense(reference, candidate):
 
 
 def compare_knn(reference, candidate, oracle, ani):
+    """Check kNN scores and use dense CPU distances to verify cutoff ties"""
     error = 0.0
     substitutions = 0
     for sample, cpu_row in reference.items():
@@ -129,6 +133,7 @@ def compare_knn(reference, candidate, oracle, ani):
 
 
 def main():
+    """Run the GPU smoke cases and compare their output with CPU distances"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=Path.cwd())
     parser.add_argument("--dataset", default="1k_subset")

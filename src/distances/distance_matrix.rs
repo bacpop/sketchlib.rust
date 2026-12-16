@@ -6,21 +6,24 @@ use std::fmt;
 
 use crate::sketch::multisketch::MultiSketch;
 
-/// Index k in long form, given ref vs ref sample pair (i, j) and total samples n in square form
+/// Index `k` in long form for ref vs ref sample pair `(i, j)` in a square
+/// matrix of size `n × n`, packing the strict upper triangle (`i < j`) row by row
 #[inline(always)]
 pub fn square_to_condensed(i: usize, j: usize, n: usize) -> usize {
     debug_assert!(j > i);
     n * i - ((i * (i + 1)) >> 1) + j - 1 - i
 }
 
-/// Index k in long form, given ref vs query sample pair (i, j) and total samples n in rectangular form
+/// Index `k` in long form for ref vs query sample pair `(i, j)` in a
+/// rectangular matrix with `n` query columns, storing all pairs row by row
 #[inline(always)]
 pub fn ref_query_index(i: usize, j: usize, n: usize) -> usize {
     debug_assert!(j > i);
     i * n + j
 }
 
-/// Indexes (i, j) in rectangular form, given k and total samples n in long form
+/// Indices `(i, j)` in a rectangular ref vs query matrix with `n` query
+/// columns, given the row-major index `k` in long form
 #[inline(always)]
 #[cfg_attr(feature = "gpu", cuda_device::device)]
 pub fn calc_query_indices(k: usize, n: usize) -> (usize, usize) {
@@ -30,7 +33,8 @@ pub fn calc_query_indices(k: usize, n: usize) -> (usize, usize) {
     (i, j)
 }
 
-/// Indexes j in square form, given k, index i (use [`calc_row_idx`]) and total samples n in long form
+/// Column `j` in an `n × n` square matrix, given the index `k` in the row-major
+/// strict upper triangle (`i < j`) and the row `i` from [`calc_row_idx`]
 #[inline(always)]
 #[cfg_attr(feature = "gpu", cuda_device::device)]
 pub fn calc_col_idx(k: usize, i: usize, n: usize) -> usize {
@@ -42,8 +46,9 @@ pub fn calc_col_idx(k: usize, i: usize, n: usize) -> usize {
         as usize
 }
 
-/// Indexes i in square form, given k and total samples n in long form
-#[inline(always)]
+/// Row `i` in an `n × n` square matrix, given the index `k` in the row-major
+/// strict upper triangle (`i < j`)
+#[cfg_attr(not(feature = "gpu"), inline(always))]
 #[cfg_attr(feature = "gpu", cuda_device::device)]
 pub fn calc_row_idx(k: usize, n: usize) -> usize {
     let k_i64 = k as i64;
@@ -52,18 +57,20 @@ pub fn calc_row_idx(k: usize, n: usize) -> usize {
         - (((-8 * k_i64 + 4 * n_i64 * (n_i64 - 1) - 7) as f64).sqrt() / 2.0 - 0.5).floor() as usize
 }
 
-// Equivalents k -> i,j when including the diagonal
 #[inline(always)]
 fn triangular_n_diag(x: usize) -> usize {
     x * (x + 1) / 2
 }
 
+/// Index where row `i` begins in the packed upper triangle of an `n × n`
+/// matrix, including the diagonal. For `i == n`, returns the total length.
 #[inline(always)]
 fn row_start_inclusive(i: usize, n: usize) -> usize {
     triangular_n_diag(n) - triangular_n_diag(n - i)
 }
 
-/// Row i for upper-triangle row-major indexing, including the diagonal.
+/// Row `i` in an `n × n` square matrix, given the index `k` in the row-major
+/// upper triangle, including the diagonal (`i <= j`)
 #[inline(always)]
 pub fn calc_row_idx_diag(k: usize, n: usize) -> usize {
     debug_assert!(k < triangular_n_diag(n));
@@ -72,14 +79,17 @@ pub fn calc_row_idx_diag(k: usize, n: usize) -> usize {
     let a = 2 * n64 + 1;
     let d = a * a - 8 * (k as i64);
 
-    // The quadratic root uses ceil(sqrt(d)) before integer division.
+    // Invert the row-start formula. Rounding the square root up keeps the
+    // last index of a row from spilling into the next row.
     let sqrt_floor = d.isqrt();
     let sqrt_ceil = sqrt_floor + i64::from(sqrt_floor * sqrt_floor != d);
 
     ((a - sqrt_ceil) / 2) as usize
 }
 
-/// Column j for row i, given k, for upper-triangle indexing including the diagonal.
+/// Column `j` in an `n × n` square matrix, given the index `k` in the row-major
+/// upper triangle, including the diagonal (`i <= j`), and the row `i` from
+/// [`calc_row_idx_diag`]
 #[inline(always)]
 pub fn calc_col_idx_diag(k: usize, i: usize, n: usize) -> usize {
     debug_assert!(i < n);
@@ -165,7 +175,7 @@ pub trait Distances<'a> {
 /// A dense distance matrix in long form, which can represent ref vs ref
 /// or ref vs query depending on whether `query_names` is set
 pub struct DistanceMatrix<'a> {
-    pub n_distances: usize,
+    n_distances: usize,
     jaccard: DistType,
     distances: Vec<f32>,
     ref_names: Vec<&'a str>,

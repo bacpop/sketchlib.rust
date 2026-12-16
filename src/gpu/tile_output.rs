@@ -1,4 +1,8 @@
-//! Pinned tile output and stream-ordered transfer to host consumers.
+//! Copies GPU distance tile results into reusable pinned host buffers.
+//!
+//! On the tile's CUDA stream, copies all pairwise scores in dense mode or
+//! selects and copies nearest-neighbour candidates in kNN mode.
+
 use super::topk;
 use cuda_async::{
     device_box::DeviceBox,
@@ -8,23 +12,29 @@ use cuda_async::{
 use cuda_core::{memory::memcpy_dtoh_async, Context as CudaContext, DriverError, PinnedHostBuffer};
 use std::{future::IntoFuture, mem, sync::Arc};
 
-/// Pinned buffers, with a candidate layout only after a tile fills them.
+/// Pinned host buffers for dense scores or kNN candidates. Filled candidate
+/// buffers include the tile's layout.
 pub(super) enum TileOutput<L> {
     Dense(Arc<PinnedHostBuffer<f32>>),
     Candidates(CandidateOutput<L>),
 }
 
+/// kNN candidate output buffers and layout
 pub(super) struct CandidateOutput<L> {
     pub keys: Arc<PinnedHostBuffer<f32>>,
     pub ids: Arc<PinnedHostBuffer<u32>>,
     pub layout: L,
 }
 
+/// Reusable output buffers before a tile is assigned
 pub(super) type HostOutput = TileOutput<()>;
+/// Output ready for the host to consume after the transfer completes
 pub(super) type CompletedOutput = TileOutput<topk::CandidateLayout>;
+/// Candidate buffers with the row layout needed by the host merge
 pub(super) type CompletedCandidates = CandidateOutput<topk::CandidateLayout>;
 
 impl TileOutput<()> {
+    /// Allocate a pinned slot for dense distances or kNN candidates
     pub fn new(
         ctx: &Arc<CudaContext>,
         max_distances: usize,
@@ -42,6 +52,7 @@ impl TileOutput<()> {
 }
 
 impl CandidateOutput<topk::CandidateLayout> {
+    /// Drop the tile-specific layout so the buffers can hold a different tile
     pub fn into_buffers(self) -> HostOutput {
         HostOutput::Candidates(CandidateOutput {
             keys: self.keys,
@@ -51,14 +62,16 @@ impl CandidateOutput<topk::CandidateLayout> {
     }
 }
 
+/// Copy dense distances or select and copy kNN candidates on the tile stream
 pub(super) struct Finish {
     pub distances: DeviceBox<[f32]>,
     pub host: HostOutput,
     pub selection: Option<topk::PreparedSelection>,
 }
 
-/// Obtain the DMA pointer exclusively before retaining a second owner. No Rust
-/// reads or writes occur until the completion lease releases that owner.
+/// Get a writable pointer while the buffer has one owner. Retain a second
+/// owner so the buffer stays alive until the copy completes, even on cancellation.
+/// The host must wait for completion before reading or writing the buffer.
 fn destination<T: cuda_core::DeviceCopy + Send + Sync + 'static>(
     ctx: &ExecutionContext,
     buffer: &mut Arc<PinnedHostBuffer<T>>,

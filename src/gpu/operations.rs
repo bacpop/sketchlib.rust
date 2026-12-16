@@ -1,4 +1,5 @@
-//! Stream-ordered allocation, transfers and asynchronous resource ownership.
+//! Stream-ordered allocation, transfers and asynchronous resource ownership
+
 use cuda_async::{
     device_box::DeviceBox,
     device_context::with_default_device_policy,
@@ -12,12 +13,13 @@ use cuda_core::{
 };
 use std::{future::IntoFuture, marker::PhantomData, mem, sync::Arc};
 
-/// Fallible custom operations avoid panics and bind their captured device at
-/// execution time. The closure is monomorphised; borrowed H2D inputs stay borrowed.
+/// Wraps a fallible closure as a `DeviceOperation`. When executed, binds the
+/// CUDA context to the current thread before calling the closure.
 struct RawOperation<O, F> {
     run: F,
     output: PhantomData<fn() -> O>,
 }
+
 fn raw_operation<O: Send, F: FnOnce(&ExecutionContext) -> Result<O, DeviceError> + Send>(
     run: F,
 ) -> RawOperation<O, F> {
@@ -26,6 +28,7 @@ fn raw_operation<O: Send, F: FnOnce(&ExecutionContext) -> Result<O, DeviceError>
         output: PhantomData,
     }
 }
+
 impl<O: Send, F: FnOnce(&ExecutionContext) -> Result<O, DeviceError> + Send> DeviceOperation
     for RawOperation<O, F>
 {
@@ -35,6 +38,7 @@ impl<O: Send, F: FnOnce(&ExecutionContext) -> Result<O, DeviceError> + Send> Dev
         (self.run)(ctx)
     }
 }
+
 impl<O: Send, F: FnOnce(&ExecutionContext) -> Result<O, DeviceError> + Send> IntoFuture
     for RawOperation<O, F>
 {
@@ -48,6 +52,8 @@ impl<O: Send, F: FnOnce(&ExecutionContext) -> Result<O, DeviceError> + Send> Int
     }
 }
 
+/// Copy a host slice to the device on the operation's stream.
+/// The caller must keep the source alive until the copy completes.
 pub(super) fn h2d<T: DeviceCopy + Send + Sync + 'static>(
     host_data: &[T],
 ) -> impl DeviceOperation<Output = DeviceBox<[T]>> + '_ {
@@ -64,6 +70,8 @@ pub(super) fn h2d<T: DeviceCopy + Send + Sync + 'static>(
         Ok(buffer)
     })
 }
+
+/// Allocate a device buffer and zero its bytes on the operation's stream.
 pub(super) fn zeroed<T: DeviceCopy + Send>(
     n: usize,
 ) -> impl DeviceOperation<Output = DeviceBox<[T]>> {

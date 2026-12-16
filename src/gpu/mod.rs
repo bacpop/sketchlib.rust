@@ -1,3 +1,6 @@
+//! CUDA self-distances and nearest neighbours for sketch collections.
+//! Load the sketches into pinned host memory before calling the distance API.
+
 use std::collections::{BinaryHeap, VecDeque};
 use std::fmt::Write as FmtWrite;
 use std::future::Future;
@@ -92,6 +95,9 @@ fn calc_jaccard_index(
 mod kernels {
     use super::*;
 
+    /// Compute sketch-pair scores (ANI/Jaccard) using one GPU thread per pair,
+    /// writing to `dist` in row-major order. Diagonal tiles include only pairs
+    /// with `i < j`; off-diagonal tiles include every pair
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(domain = 1, block = (256, 1, 1))]
@@ -161,12 +167,14 @@ mod kernels {
         }
     }
 
+    /// Change the sketch layout so adjacent samples are contiguous in device
+    /// memory: `[sample][k-mer][bin]` -> `[k-mer][bin][sample]`.
+    /// Strides in `u64` words, ordered as `(sample, k-mer, bin)`:
+    /// `(n_bins * n_kmers, n_bins, 1)` -> `(1, n_samples * n_bins, n_samples)`.
+    /// `n_bins` includes all bit planes.
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(domain = 1, block = (256, 1, 1))]
-    // Host [sample][k-mer][bin] -> device [k-mer][bin][sample].
-    // Strides (bin, k-mer, sample): (1, n_bins, n_bins * n_kmers)
-    // -> (n_samples, n_samples * n_bins, 1). n_bins includes all bit planes.
     pub fn interleave_sketches(
         sketch_slice: &[u64],
         n_samples: usize,
@@ -177,7 +185,6 @@ mod kernels {
         let idx = thread::index_1d();
         let idx_raw = idx.get();
 
-        // In the output, k-mer outer index, then bin, then sample
         if let Some(interleaved_elem) = interleaved.get_mut(idx) {
             let sample_idx = idx_raw % n_samples;
             let bin_idx = (idx_raw / n_samples) % n_bins;
@@ -256,8 +263,11 @@ impl DistTile {
         }
     }
 
-    /// Build one stream-ordered operation; scheduling and completion stay with
-    /// the caller. The returned owners also protect cancelled in-flight work.
+    /// Builds a sequence of operations for one CUDA stream: upload and
+    /// interleave the tile's sketches, compute pairwise scores, and copy the
+    /// results to the host. If `selection` is set, selects nearest-neighbour
+    /// candidates on the GPU before copying. The caller submits the operation
+    /// and awaits completion.
     fn pipeline(
         &self,
         module: kernels::LoadedModule,
@@ -274,8 +284,9 @@ impl DistTile {
         impl DeviceOperation<Output = (CompletedOutput, impl Send), IntoFuture: Send> + '_,
         Error,
     > {
-        // Prepare contracts before any device work is submitted, so failures
-        // propagate normally rather than panicking inside a pipeline closure.
+        // Prepare launch contracts before any device work is submitted, so
+        // failures propagate normally rather than panicking inside a pipeline
+        // closure.
         let prepared_ref = module.prepare_interleave_sketches(self.interleave_ref_cfg)?;
         let prepared_query = module.prepare_interleave_sketches(self.interleave_query_cfg)?;
         let prepared_dist = module.prepare_dists(self.distance_cfg)?;
@@ -290,6 +301,9 @@ impl DistTile {
         let query_slice = &self.sketches[self.query_bins.clone()];
         let host_sketches = Arc::clone(&self.sketches);
         let module_owner = module.clone();
+        // Whether (1 - ANI) should be calculated instead of ANI in kNN mode.
+        // Allows using `cub::DeviceBatchedTopK::MinPairs()` in both Jaccard and
+        // ANI modes. If inverse ANI is used, it is un-inverted later
         let inverse_ani = selection.is_some();
 
         // https://nvidia.github.io/cuda-rust/cuda-oxide/async-programming/concurrent-execution.html
@@ -378,7 +392,7 @@ impl DistTile {
                                         .and_then(
                                             move |(completed, output)| {
                                                 // Submission leases independently retain these
-                                                // resources through completion or cancellation.
+                                                // resources through completion or cancellation
                                                 value((
                                                     completed,
                                                     (
@@ -500,18 +514,9 @@ impl DistTile {
     }
 }
 
-/// Write GPU self-distances using at most `max_in_flight_tiles` concurrent tiles.
-/// Slots remain occupied through CPU consumption; larger limits can increase
-/// pinned host and device memory use. This limit does not set the CUDA stream count.
-/// `None` streams every unordered pair without a global ordering guarantee;
-/// `Some(k)` selects kNN.
-/// Completeness correction uses f32, including its pair-product cutoff test;
-/// values very close to the cutoff can take a different branch from CPU f64.
-/// Direct callers must configure Rayon as for CPU streaming: dense mode needs
-/// at least two workers, with one reserved for the writer; kNN needs no reservation.
-/// CPU tasks within and across tiles share that pool independently of the tile limit.
-/// Sketches must be loaded with `MultiSketch::read_sketch_data_pinned()` or
-/// `MultiSketch::read_sketch_data_block_pinned()`; ordinary host storage is rejected.
+/// Computes self-distances on a single CUDA device and writes results to
+/// `writer` on the host.
+/// See [`self_dists_stream_multi`] for input requirements and output order.
 pub fn self_dists_stream<W: IoWrite + Send>(
     writer: &mut W,
     sketches: &MultiSketch,
@@ -540,18 +545,44 @@ pub fn self_dists_stream<W: IoWrite + Send>(
     )
 }
 
-/// Validate unique visible CUDA ordinals and shared pinned-memory support.
-/// Call before loading large sketch collections to report invalid devices early.
+/// Check that the list contains at least one visible CUDA device ID and that
+/// every selected device supports unified addressing.
+/// Call this before allocating pinned sketch storage.
 pub fn validate_devices(device_ids: &[usize]) -> Result<(), Error> {
     distance_devices::validate(device_ids)
 }
 
-/// Process self-distance tiles across selected GPUs, with one stream pool per
-/// device. The in-flight limit is per GPU and includes host consumption. With
-/// multiple devices, a common block size and per-device admission limits may be
-/// reduced to fit 80% of currently free VRAM. Single-device limits are unchanged.
-/// Pinned input sharing requires unified addressing on all devices. The caller
-/// must configure Rayon as documented for `self_dists_stream`.
+/// Computes self-distances on one or more CUDA devices and writes results to `writer` on the host.
+///
+/// Supports current-format sketches (legacy format not supported).
+///
+/// Load the input with [`MultiSketch::read_sketch_data_pinned`] or
+/// [`MultiSketch::read_sketch_data_block_pinned`]. Computes Jaccard distance or
+/// ANI at a single k-mer length. Optional completeness values must follow
+/// loaded sample order. The pair-product cutoff uses `f32`, so values near the
+/// cutoff can behave differently from the CPU calculation.
+///
+/// With `knn = None`, write each unordered pair once, in no fixed order. Dense
+/// mode needs at least two Rayon workers, including one for writing. With
+/// `Some(k)`, write each sample's neighbours best first, with `1 <= k < n`.
+/// The neighbours returned can vary due to tied scores, even across runs with
+/// identical inputs and parameters.
+///
+/// `max_sketch_batch` and `max_in_flight_tiles` must be positive. The in-flight
+/// tile limit applies per GPU and includes host consumption. On multi-GPU runs,
+/// the planner may reduce the common block size or per-device tile limits as
+/// needed to fit within 80% of each GPU's free memory.
+///
+/// Currently requires a minimum of 256 sketches.
+///
+/// # Errors
+///
+/// Returns an error for unsupported inputs or failed CUDA or output operations.
+/// Dense output may already be partly written when an error occurs.
+///
+/// # Panics
+///
+/// Panics if `n` differs from the number of loaded samples.
 pub fn self_dists_stream_multi<W: IoWrite + Send>(
     writer: &mut W,
     sketches: &MultiSketch,
@@ -691,7 +722,7 @@ pub fn self_dists_stream_multi<W: IoWrite + Send>(
                     }
                     Ok(())
                 })).unwrap_or_else(|_| Err(anyhow!("GPU distance writer panicked")));
-                // Publish the actual I/O error before receiver drop wakes producers.
+                // Publish the actual I/O error before receiver drop wakes producers
                 let failed = result.is_err();
                 let _ = writer_done_tx.send(result);
                 if failed {
@@ -736,7 +767,7 @@ pub fn self_dists_stream_multi<W: IoWrite + Send>(
                                     host_output,
                                 )?;
                                 let (output, device_buffers) = operation.schedule(policy.as_ref())?.await?;
-                                // Device buffers are dropped on the GPU dispatch thread.
+                                // Device buffers are dropped on the GPU dispatch thread
                                 drop(device_buffers);
                                 Ok::<_, Error>((device_index, tile, output))
                             }.await.with_context(|| format!("GPU {id}, tile {:?} x {:?}", ranges.0, ranges.1))
@@ -788,6 +819,8 @@ pub fn self_dists_stream_multi<W: IoWrite + Send>(
                             });
                             consumers.spawn(async move {
                                 let result = done_rx.await.context("GPU tile consumer stopped")??;
+                                // Wait for the writer as well as the formatter so
+                                // unfinished output still counts against the tile limit
                                 written_rx.await.context("GPU distance writer stopped")?;
                                 Ok::<_, Error>((device_index, result))
                             });
@@ -840,7 +873,10 @@ pub fn self_dists_stream_multi<W: IoWrite + Send>(
         );
     }
     if knn.is_some() {
-        log::info!("Accumlated time for host global kNN merging: {:.3}s", merge_time.as_secs_f64());
+        log::info!(
+            "Accumulated time for host global kNN merging: {:.3}s",
+            merge_time.as_secs_f64()
+        );
     }
     result
 }

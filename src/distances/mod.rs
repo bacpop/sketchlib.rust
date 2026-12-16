@@ -50,7 +50,7 @@ pub fn set_k(sketches: &MultiSketch, kmer: Option<usize>, ani: bool) -> Result<D
     Ok(dist_type)
 }
 
-// Add to distances, only keep the best knn or fewer
+/// Add to distances, keeping only the best `knn` or fewer
 #[inline(always)]
 pub(crate) fn push_heap<T: PartialOrd + Ord>(heap: &mut BinaryHeap<T>, dist_item: T, knn: usize) {
     if heap.len() < knn || dist_item < *heap.peek().unwrap() {

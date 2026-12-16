@@ -12,7 +12,7 @@
 //!   for information on how to select good lengths.
 //! - ANI distance resolution is highly affected by sketch size at higher mismatch
 //!   levels, so note that if you see lots of samples at around 80% they may be much lower than
-//!   this. We recommend checking the Jaccard values in this case, if they are close to 0
+//!   this. We recommend checking the Jaccard values in this case - if they are close to 0
 //!   you should increase the sketch size.
 //!
 //! ## Files/databases
@@ -325,11 +325,12 @@ pub fn main() -> Result<(), Error> {
                     "GPU support is not enabled; rebuild with `cargo oxide build --features gpu`."
                 );
             }
+            // Reference-vs-query comparisons are currently only supported on CPU
             let use_gpu = !gpu.is_empty() && query_db.is_none();
 
             if knn.is_none() {
                 // Dense path streams output via an internal writer thread running
-                // concurrently with compute (mirrors Sketch/Append/Inverted Build/Query).
+                // concurrently with compute (mirrors Sketch/Append/Inverted Build/Query)
                 set_threads_with_writer(*threads);
             } else {
                 // Sparse/kNN path: unchanged, single-shot write, no writer thread.
@@ -348,6 +349,8 @@ pub fn main() -> Result<(), Error> {
             #[cfg(feature = "gpu")]
             if use_gpu {
                 gpu::validate_devices(gpu)?;
+                // Allocate pinned input once using the first device's context
+                // Validation has checked that every selected device can share it
                 let device = gpu[0];
                 match subset_names.as_deref() {
                     Some(names) => {

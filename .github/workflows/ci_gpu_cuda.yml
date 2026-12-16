@@ -15,6 +15,7 @@ jobs:
       CUDA_TOOLKIT_PATH: /usr/local/cuda-13.5
       CLANG_PATH: /usr/bin/clang-23
       LIBCLANG_PATH: /usr/lib/llvm-23/lib
+      # Keep the CLI revision in sync with the CUDA Oxide crates in Cargo.toml
       OXIDE_REV: 4f3dfdba4514887e426c9bf89567133adbf9452c
 
     steps:
@@ -55,5 +56,6 @@ jobs:
 
       - name: Lint with GPU feature enabled
         env:
+          # Plain Clippy needs this to be able to compile CUDA Oxide's macros
           RUSTC_BOOTSTRAP: "1"
         run: cargo clippy --features gpu --all-targets

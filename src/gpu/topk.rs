@@ -1,4 +1,7 @@
-//! CUB workspace sizing and stream-ordered selection over existing distances.
+//! Selects kNN candidates from computed GPU tile scores using CUB.
+//!
+//! Sizes the temporary workspace and runs selection on the tile's CUDA stream.
+
 use super::operations::allocate;
 use anyhow::{ensure, Context, Result};
 use cuda_async::{device_box::DeviceBox, device_operation::ExecutionContext, error::DeviceError};
@@ -8,8 +11,8 @@ use std::{
     mem, ptr,
 };
 
-// Handwritten C ABI: View matches C++'s iterator input, not a device allocation.
-// Pointer-bearing views are constructed only for a query/submission, never cached.
+/// Defines how CUB reads each sample's candidate scores from the tile buffer.
+/// Discriminants must match `Layout` in `cub_topk.cu`.
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Layout {
@@ -17,6 +20,9 @@ enum Layout {
     QueryColumns = 1,
     DiagonalRows = 2,
 }
+
+/// Must match `View` in `cub_topk.cu`. Each call builds a view for workspace
+/// sizing or candidate selection.
 #[repr(C)]
 struct View {
     keys: *const f32,
@@ -25,6 +31,7 @@ struct View {
     samples: usize,
     layout: Layout,
 }
+
 extern "C" {
     fn sketchlib_topk_limits(chunk: *mut usize, k: *mut usize);
     fn sketchlib_batched_topk(
@@ -51,6 +58,7 @@ extern "C" {
     ) -> c_int;
     fn sketchlib_topk_error_string(status: c_int) -> *const c_char;
 }
+
 fn check(status: c_int) -> Result<(), DeviceError> {
     if status == 0 {
         return Ok(());
@@ -61,12 +69,16 @@ fn check(status: c_int) -> Result<(), DeviceError> {
         "CUB tile selection: {message} (runtime error {status})"
     )))
 }
+
+/// Chunk width and maximum k compiled into the CUB wrapper
 #[derive(Clone, Copy)]
 pub(super) struct Limits {
     chunk: usize,
     k: usize,
 }
+
 impl Limits {
+    /// Read the limits compiled into the CUB wrapper
     pub fn compiled() -> Self {
         let mut limits = Self { chunk: 0, k: 0 };
         unsafe { sketchlib_topk_limits(&mut limits.chunk, &mut limits.k) };
@@ -74,12 +86,18 @@ impl Limits {
     }
 }
 
-/// Candidate rows are packed by direction. IDs are local to the opposite block.
+/// Describes the packed kNN candidates, with one row per sample.
+/// Off-diagonal tiles store reference rows first, then query rows.
+/// Candidate IDs are local to the block containing the neighbour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct CandidateLayout {
+    /// Maximum neighbours for each sample after host merge
     pub k: usize,
+    /// Number of candidates per reference row
     pub ref_stride: usize,
+    /// Number of candidates per query row. Zero for diagonal tiles
     pub query_stride: usize,
+    /// Total number of candidate score-ID pairs in the tile output
     pub count: usize,
 }
 
@@ -108,10 +126,14 @@ impl Direction {
                 .checked_mul(chunks)
                 .and_then(|n| c_int::try_from(n).ok())
                 .context("CUB segment count exceeds int")?;
-            // Every full chunk contributes k winners. The last may be shorter.
+            // Each discarded candidate has at least k candidates with equal or
+            // better scores in its chunk. Keep up to k candidates per chunk for
+            // the host merge. The last chunk may contain fewer than k entries.
             let stride = width / limits.chunk * k + (width % limits.chunk).min(k);
             (stride, Some(Batch { chunks, segments }))
         } else {
+            // Fall back to selecting from a whole row when k exceeds the
+            // batched limit
             (k, None)
         };
         Ok(Self {
@@ -158,9 +180,11 @@ impl Direction {
     }
 }
 
-/// Device-specific launches and shared scratch for the two selection directions.
+/// Holds the selection plan, candidate layout, and required CUB workspace size
+/// for a tile shape on a specific CUDA device.
 #[derive(Clone, Copy)]
 pub(super) struct PreparedSelection {
+    /// Candidate layout shared with the host merge
     pub layout: CandidateLayout,
     nr: usize,
     nq: usize,
@@ -181,6 +205,9 @@ impl PreparedSelection {
         );
         ensure!(!diagonal || nr == nq, "Diagonal CUB tile must be square");
 
+        // Off-diagonal tiles contribute candidates to both blocks. For a
+        // diagonal tile, each sample's row reads every pair involving
+        // that sample from the packed upper triangle.
         let ref_rows = if diagonal {
             (nr > 1)
                 .then(|| Direction::new(Layout::DiagonalRows, nr, nr - 1, k, limits))
@@ -208,12 +235,14 @@ impl PreparedSelection {
             nq,
             ref_rows,
             query_columns,
+            // Keep a non-null allocation even if CUB reports no scratch
             scratch_bytes: 1,
         };
         selection.device_bytes()?;
         Ok(selection)
     }
 
+    /// Plan selection and query workspace sizes on the selected device
     pub fn new(
         nr: usize,
         nq: usize,
@@ -240,12 +269,14 @@ impl PreparedSelection {
                     ptr::null_mut(),
                 )?;
             }
+            // Both directions run in order on one stream and reuse the workspace
             selection.scratch_bytes = selection.scratch_bytes.max(bytes);
         }
         selection.device_bytes()?;
         Ok(selection)
     }
 
+    /// Count bytes for the candidate keys, IDs and scratch space
     pub fn device_bytes(self) -> Result<usize> {
         self.layout
             .count
@@ -265,11 +296,13 @@ impl PreparedSelection {
     }
 }
 
-/// Enqueue prepared selection on the tile stream, with three leased allocations.
+/// Enqueues candidate selection on the tile's CUDA stream and returns device
+/// buffers for the selected scores and neighbour IDs.
 ///
 /// # Safety
-/// The execution context must be current, distances retained through completion,
-/// and selection must have been prepared on this device for the distance layout.
+/// The CUDA context `ctx` must be current on the calling thread. `selection`
+/// must have been prepared for that device and the layout of `distances`. The
+/// distance buffer must remain valid until selection completes.
 pub(super) unsafe fn select(
     ctx: &ExecutionContext,
     distances: &DeviceBox<[f32]>,
