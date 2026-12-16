@@ -598,6 +598,39 @@ mod tests {
     }
 
     #[test]
+    /// `--no-write-skq` skips only the .skq that precluster needs: the index, and so every query
+    /// against it, must be the same as with the default build (`inverted_query`)
+    fn inverted_build_without_skq() {
+        let sandbox = TestSetup::setup();
+        sandbox.copy_input_file_to_wd("14412_3#82.contigs_velvet.fa.gz");
+        sandbox.copy_input_file_to_wd("14412_3#84.contigs_velvet.fa.gz");
+        sandbox.copy_input_file_to_wd("R6.fa.gz");
+        sandbox.copy_input_file_to_wd("TIGR4.fa.gz");
+        sandbox.copy_input_file_to_wd("rfile.txt");
+
+        Command::new(cmd::cargo_bin!("sketchlib"))
+            .current_dir(sandbox.get_wd())
+            .args([
+                "inverted", "build", "-o", "no_skq", "-v", "-k", "21", "-s", "10",
+            ])
+            .args(["-f", "rfile.txt", "--no-write-skq"])
+            .assert()
+            .success();
+        assert!(sandbox.file_exists("no_skq.ski"));
+        assert!(!sandbox.file_exists("no_skq.skq"));
+
+        Command::new(cmd::cargo_bin!("sketchlib"))
+            .current_dir(sandbox.get_wd())
+            .args(["inverted", "query", "-v", "-f", "rfile.txt", "no_skq.ski"])
+            .assert()
+            .stdout_eq(
+                sandbox
+                    .snapbox_file("inverted_query_count.stdout", TestDir::Correct)
+                    .unordered(),
+            );
+    }
+
+    #[test]
     fn inverted_precluster() {
         let sandbox = TestSetup::setup();
 

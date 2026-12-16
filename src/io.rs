@@ -16,12 +16,12 @@ use regex::Regex;
 pub type InputFastx = (String, Vec<String>);
 
 /// Iterator for needletail records
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 pub struct NeedletailIterator {
     reader: Box<dyn needletail::FastxReader>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 impl NeedletailIterator {
     /// Construct from needletail readers
     pub fn new(reader: Box<dyn needletail::FastxReader>) -> Self {
@@ -29,7 +29,7 @@ impl NeedletailIterator {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 impl Iterator for NeedletailIterator {
     type Item = (Vec<u8>, Option<Vec<u8>>);
 
