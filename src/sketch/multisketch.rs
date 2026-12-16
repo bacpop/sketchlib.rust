@@ -348,7 +348,7 @@ impl MultiSketch {
                 expected
             );
         }
-        self.sketch_bins = values;
+        self.sketch_bins = SketchStorage::Cpu(values);
         Ok(())
     }
 
