@@ -12,6 +12,7 @@ jobs:
   cuda-build:
     runs-on: ubuntu-24.04
     env:
+      RUSTUP_TOOLCHAIN: "1.99.1"
       CUDA_TOOLKIT_PATH: /usr/local/cuda-13.5
       CLANG_PATH: /usr/bin/clang-23
       LIBCLANG_PATH: /usr/lib/llvm-23/lib
@@ -23,6 +24,11 @@ jobs:
         uses: actions/checkout@v6
         with:
           persist-credentials: false
+
+      - name: Install Rust toolchain for CUDA Oxide
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal \
+            --component rust-src --component rustc-dev --component llvm-tools --component clippy
 
       - name: Install CUDA Toolkit 13.5 and Clang 23
         shell: bash
@@ -49,7 +55,7 @@ jobs:
           echo "$CUDA_TOOLKIT_PATH/bin" >> "$GITHUB_PATH"
 
       - name: Install cargo-oxide
-        run: cargo +1.99.1 install --git https://github.com/NVIDIA/cuda-rust.git --rev "$OXIDE_REV" cargo-oxide
+        run: cargo install --git https://github.com/NVIDIA/cuda-rust.git --rev "$OXIDE_REV" cargo-oxide
 
       - name: Compile with `gpu` feature enabled
         run: cargo oxide build --features gpu
