@@ -25,7 +25,6 @@ pub fn ref_query_index(i: usize, j: usize, n: usize) -> usize {
 /// Indices `(i, j)` in a rectangular ref vs query matrix with `n` query
 /// columns, given the row-major index `k` in long form
 #[inline(always)]
-#[cfg_attr(feature = "gpu", cuda_device::device)]
 pub fn calc_query_indices(k: usize, n: usize) -> (usize, usize) {
     let i = k / n;
     let j = k % n;
@@ -36,7 +35,6 @@ pub fn calc_query_indices(k: usize, n: usize) -> (usize, usize) {
 /// Column `j` in an `n × n` square matrix, given the index `k` in the row-major
 /// strict upper triangle (`i < j`) and the row `i` from [`calc_row_idx`]
 #[inline(always)]
-#[cfg_attr(feature = "gpu", cuda_device::device)]
 pub fn calc_col_idx(k: usize, i: usize, n: usize) -> usize {
     debug_assert!(i < n);
     let k_i64 = k as i64;
@@ -48,8 +46,7 @@ pub fn calc_col_idx(k: usize, i: usize, n: usize) -> usize {
 
 /// Row `i` in an `n × n` square matrix, given the index `k` in the row-major
 /// strict upper triangle (`i < j`)
-#[cfg_attr(not(feature = "gpu"), inline(always))]
-#[cfg_attr(feature = "gpu", cuda_device::device)]
+#[inline(always)]
 pub fn calc_row_idx(k: usize, n: usize) -> usize {
     let k_i64 = k as i64;
     let n_i64 = n as i64;
