@@ -87,13 +87,13 @@
 //! For dense Jaccard distances on one GPU, run
 //! 
 //! ```bash
-//! target/release/sketchlib dist -k 31 --gpu 0 database_prefix
+//! sketchlib dist -k 31 --gpu 0 db_name
 //! ```
 //! 
 //! For the 50 nearest neighbours by ANI on two GPUs, run
 //! 
 //! ```bash
-//! target/release/sketchlib dist -k 31 --ani --gpu 0,1 --knn 50 database_prefix
+//! sketchlib dist -k 31 --ani --gpu 0,1 --knn 50 db_name
 //! ```
 //! 
 //! You can also repeat the flag as `--gpu 0 --gpu 1`. Device IDs follow CUDA's
