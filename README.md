@@ -12,7 +12,7 @@
 ## Description
 
 This is a reimplementation and extension of [pp-sketchlib](https://github.com/bacpop/pp-sketchlib)
-in the rust language. This version is optimised for larger sample numbers, particularly
+in the Rust language. This version is optimised for larger sample numbers, particularly
 allowing subsets of samples to be compared.
 
 ### News
@@ -34,7 +34,7 @@ Choose from:
 3. Use conda install -c bioconda sketchlib.
 4. Build from source
 
-For 2) or 4) you must have the rust toolchain installed.
+For 2) or 4) you must have the Rust toolchain installed. Building from source with GPU support enabled requires additional dependencies - see below.
 
 ### OS X users
 
@@ -46,120 +46,48 @@ If you get a message saying the binary isn't signed by Apple and can't be run, u
 xattr -d "com.apple.quarantine" ./sketchlib
 ```
 
-### Build from source
+### Build from source (CPU)
 
 1. Clone the repository with git clone.
 2. Run `cargo install --path .` or `RUSTFLAGS="-C target-cpu=native" cargo install --path .` to optimise for your machine.
 
-These commands build the CPU version. GPU builds use `cargo-oxide` and require
-CUDA Toolkit 13.5 or newer, including CCCL/CUB 3.5+ and `nvcc`. Select the toolkit
-explicitly, for example:
+### Build from source (CUDA)
+
+Follow the [CUDA Oxide installation guide](https://nvidia.github.io/cuda-rust/cuda-oxide/getting-started/installation.html)
+to set up CUDA, LLVM and Clang. Sketchlib requires CUDA Toolkit 13.5 or newer,
+including `nvcc` and CCCL/CUB 3.5 or newer. See the [GPU CI workflow](.github/workflows/ci_gpu_cuda.yml)
+for the setup used on Ubuntu 24.04.
+
+Install Rust 1.99.1 and the version of `cargo-oxide` that matches this checkout.
 
 ```bash
-CUDA_HOME=/usr/local/cuda-13.5 cargo oxide build --features gpu
+rustup toolchain install 1.99.1
+rustup component add rust-src rustc-dev rust-analyzer clippy rustfmt llvm-tools --toolchain 1.99.1
+cargo +1.99.1 install --git https://github.com/NVIDIA/cuda-rust.git \
+  --rev 4f3dfdba4514887e426c9bf89567133adbf9452c cargo-oxide
 ```
 
-`CUDA_TOOLKIT_PATH` takes precedence over `CUDA_HOME` when both are set. Cargo
-compiles the CUB kNN wrapper with `nvcc` and links the CUDA runtime statically;
-no separate CUB installation or manual linking step is needed. GPU support is
-optional and must be enabled with `--features gpu`.
+`rust-analyzer`, `clippy` and `rustfmt` are optional for building.
 
-The project defaults to the portable `sm_75` Rust target for Turing and newer
-GPUs. The CUB wrapper includes SM75, SM80 and SM120 native code, with SM75/SM80
-PTX fallbacks. An explicit `cargo oxide build --arch ...` overrides the Rust
-target and adds matching native CUB code if needed, retaining the fixed CUB
-images. Target precedence is `--arch`, then the `CUDA_OXIDE_TARGET` environment
-variable, then `default-arch` in `.cargo/cuda-oxide.toml`. Ordinary Cargo checks
-without `CUDA_OXIDE_TARGET` use the fixed CUB images.
-
-Raising the Rust target can exclude older GPUs even though CUB still includes
-their images; the resulting Rust kernels must support every GPU selected at
-runtime. PTX fallbacks allow the driver to compile CUB code for compatible
-newer GPUs, provided it understands the PTX version emitted by the toolkit.
-The native SM120 image also supports drivers that can execute native code but
-cannot JIT that toolkit's newer PTX.
-
-### GPU editor setup
-
-For rust-analyzer, enable the `gpu` feature explicitly to include GPU code in
-editor analysis. For example, add these local settings to VS Code's
-`.vscode/settings.json` (already ignored by git):
-
-```json
-{
-  "rust-analyzer.cargo.features": ["gpu"],
-  "rust-analyzer.cargo.extraEnv": {
-    "CUDA_HOME": "/usr/local/cuda-13.5",
-    "RUSTC_BOOTSTRAP": "1"
-  }
-}
-```
-
-Replace the toolkit path with your CUDA 13.5+ installation. An inherited
-`CUDA_TOOLKIT_PATH` takes precedence over `CUDA_HOME`. The current cuda-oxide
-dependencies use unstable macro features on the pinned Rust toolchain, so
-`RUSTC_BOOTSTRAP=1` is needed for Cargo checking; keep this setting in the local
-editor environment.
-
-For CPU-only development, set `rust-analyzer.cargo.features` to `[]` and remove
-the GPU environment entries. Avoid `"all"` on CPU-only machines because it also
-enables GPU dependencies. Check-on-save inherits the Cargo feature list by
-default; remove or align any explicit `rust-analyzer.check.features` override.
-See the [rust-analyzer configuration reference](https://rust-analyzer.github.io/book/configuration)
-for equivalent settings in other editors. Reload the rust-analyzer workspace
-after changing settings.
-
-These settings enable feature-gated analysis and ordinary Cargo checking;
-they do not provide full CUDA device-code validation. Build GPU kernels with
-`CUDA_HOME=/usr/local/cuda-13.5 cargo oxide build --features gpu`.
-
-### Multi-GPU self-distances
-
-Select visible CUDA devices using commas or repeated arguments:
+From the repository root, select Rust 1.99.1 with `RUSTUP_TOOLCHAIN` and enable
+the `gpu` feature. Use `--arch` to choose a target for your GPUs, such as `sm_80`.
 
 ```bash
-target/release/sketchlib dist --gpu 0,1 --knn 50 database_prefix
-target/release/sketchlib dist --gpu 0 --gpu 1 database_prefix
+RUSTUP_TOOLCHAIN=1.99.1 CUDA_TOOLKIT_PATH=/usr/local/cuda-13.5 \
+  cargo oxide build --features gpu --arch sm_80
 ```
 
-Omitting `--gpu` uses the CPU. Device IDs follow CUDA visibility/order and may
-differ from `nvidia-smi` indices; verbose logs identify devices by name and
-UUID. GPU support covers dense and kNN self-distances with Jaccard/ANI.
+See [GPU all-vs-all distances](https://docs.rs/sketchlib/latest/sketchlib/#gpu-all-vs-all-distances)
+for examples of GPU distance runs.
 
-Devices share the pinned host sketches and take independent distance tiles as
-their output slots become available. Each GPU has its own four-stream pool;
-`--max-in-flight-tiles` limits tiles **per GPU**, including host consumption,
-and defaults to four. Tile-level kNN selection runs on the assigned GPU; global
-kNN selection remains on the host. Dense results share one formatter/writer
-pipeline. More GPUs can increase pinned host buffering and do not guarantee a
-speedup when host processing or PCIe bandwidth is limiting.
+The executable is `target/release/sketchlib`. Replace the toolkit path with
+your own installation path. `CUDA_TOOLKIT_PATH` takes precedence over `CUDA_HOME`
+when both are set. The default target is `sm_75` for Turing and newer GPUs, but
+this is overridden by `--arch`. For a multi-GPU run, choose a target compatible
+with every selected GPU.
 
-With multiple GPUs, the planner budgets 80% of each device's currently free
-VRAM for live tiles. It reduces the common block size below
-`--max-sketch-batch` if necessary, then caps each GPU's in-flight count to fit.
-Verbose logs report the chosen sizes and limits. Single-GPU runs retain the
-requested block size and tile limit. Device errors stop the calculation; there
-is no silent device skipping or CPU fallback. Selected devices must support
-unified addressing and the compiled kernel targets.
-
-### GPU development checks
-
-The context regression test requires three visible CUDA GPUs compatible with
-the compiled kernels and uses visible devices 0–2. It is ignored during normal
-test runs; run it explicitly with:
-
-```bash
-CUDA_HOME=/usr/local/cuda-13.5 cargo oxide test -- \
-  --release --features gpu --lib \
-  cub_and_raw_operations_bind_their_own_context \
-  -- --ignored --test-threads=1
-```
-
-This hardware integration test deliberately switches contexts, including
-through foreign pinned-buffer cleanup. It checks context binding for workspace
-preparation and stream operations, plus resource ownership through selection
-and candidate transfers back to the host. Selection boundary cases were
-validated separately in the CUB wrapper audit recorded in `plan.md`.
+For editor setup, hardware tests and more on build targets, see the
+[GPU development guide](docs/gpu-development.md).
 
 ## Citation
 

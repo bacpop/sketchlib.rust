@@ -80,6 +80,34 @@
 //!   it may be useful to keep only ~50 distances. This makes the memory use manageable. This sparse output
 //!   can be used with e.g. [mandrake](https://github.com/bacpop/mandrake).
 //!
+//! #### GPU all-vs-all distances
+//!
+//! CUDA-acceleration is available for all-vs-all dense and nearest-neighbour distance calculations.
+//! 
+//! For dense Jaccard distances on one GPU, run
+//! 
+//! ```bash
+//! target/release/sketchlib dist -k 31 --gpu 0 database_prefix
+//! ```
+//! 
+//! For the 50 nearest neighbours by ANI on two GPUs, run
+//! 
+//! ```bash
+//! target/release/sketchlib dist -k 31 --ani --gpu 0,1 --knn 50 database_prefix
+//! ```
+//! 
+//! You can also repeat the flag as `--gpu 0 --gpu 1`. Device IDs follow CUDA's
+//! visible device order and may differ from `nvidia-smi` indices. Use `-v` to see
+//! device names and UUIDs. Omitting `--gpu` uses the CPU. Currently only all-vs-all
+//! distances, and one k-mer size per run, are supported on the GPU.
+//! Reference-vs-query distances run on the CPU. For core/accessory regression, omit `--gpu`.
+//! GPU implementations for both are planned.
+//! 
+//! `--max-sketch-batch` defaults to 8,192 sketches per block.
+//! `--max-in-flight-tiles` defaults to four tiles per GPU. Multi-GPU runs can
+//! lower both limits to fit free GPU memory. Single-GPU runs use the requested
+//! limits. Use `-v` to see the settings in use.
+//! 
 //! ### Inverted indexes
 //!
 //! Inverted indexes can be used for:
