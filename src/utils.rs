@@ -38,7 +38,7 @@ pub fn get_progress_bar(length: usize, percent: bool, quiet: bool) -> ProgressBa
         ProgressBar::hidden()
     } else {
         let style = if percent {
-            ProgressStyle::with_template("{percent}% {bar:80.cyan/blue} eta:{eta}").unwrap()
+            ProgressStyle::with_template("{percent}% {bar:80.cyan/blue} eta:{eta_precise}").unwrap()
         } else {
             ProgressStyle::with_template("{human_pos}/{human_len} {bar:80.cyan/blue} eta:{eta}")
                 .unwrap()
