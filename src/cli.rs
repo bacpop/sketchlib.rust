@@ -17,8 +17,9 @@ pub const DEFAULT_MINQUAL: u8 = 20;
 pub const DEFAULT_SKETCHSIZE: u64 = 1000;
 /// Default nearest neighbours
 pub const DEFAULT_KNN: usize = 50;
-/// Default maximum sketches per GPU distance block
-pub const DEFAULT_MAX_SKETCH_BATCH: usize = 10_000;
+/// Default maximum sketches per GPU distance block. Deliberately matches
+/// the CUB top K chunk_size
+pub const DEFAULT_MAX_SKETCH_BATCH: usize = 8192;
 /// Default maximum in-flight distance tiles per GPU
 pub const DEFAULT_MAX_IN_FLIGHT_TILES: usize = 4;
 
